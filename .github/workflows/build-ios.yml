@@ -48,7 +48,7 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM=""
 
-            - name: Package Unsigned .ipa
+      - name: Package Unsigned .ipa
         run: |
           REPO_ROOT="$PWD"
           APP_PATH="$REPO_ROOT/build/MiBandMapsNav.xcarchive/Products/Applications/MiBandMapsNav.app"
