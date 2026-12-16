@@ -1,0 +1,18 @@
+# Xcode
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+build/
+DerivedData/
+*.ipa
+*.xcarchive
+
+# macOS / Windows
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Secrets
+*.p12
+*.mobileprovision
+GoogleService-Info.plist
