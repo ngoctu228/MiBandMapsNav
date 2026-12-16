@@ -28,7 +28,39 @@ enum RouteLinkParser {
             return coords
         }
 
-        return trimmed
+        return cleanSharedQueryString(trimmed)
+    }
+
+    /// Replaces `+` separators from Google Maps queries with spaces while preserving Plus Codes like `4C29+7PR`.
+    static func cleanSharedQueryString(_ input: String) -> String {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        let decoded = trimmed.removingPercentEncoding ?? trimmed
+        let sentinel = "__PLUS_CODE_SEP__"
+
+        // Open Location Code (Plus Code) alphabet: 23456789CFGHJMPQRVWX
+        let plusCodePattern = #"(?<![A-Za-z0-9])[23456789CFGHJMPQRVWXcfghjmpqrvwx]{4,8}\+[23456789CFGHJMPQRVWXcfghjmpqrvwx]{2,4}(?=[+,\s]|$)"#
+        var protected = decoded
+        if let regex = try? NSRegularExpression(pattern: plusCodePattern) {
+            let fullRange = NSRange(protected.startIndex..<protected.endIndex, in: protected)
+            let matches = regex.matches(in: protected, options: [], range: fullRange).reversed()
+            for match in matches {
+                if let range = Range(match.range, in: protected) {
+                    let token = String(protected[range]).replacingOccurrences(of: "+", with: sentinel)
+                    protected.replaceSubrange(range, with: token)
+                }
+            }
+        }
+
+        let cleaned = protected
+            .replacingOccurrences(of: "+", with: " ")
+            .replacingOccurrences(of: sentinel, with: "+")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+,", with: ",", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return cleaned
     }
 
     static func parseCustomSchemeURL(_ url: URL) -> String? {
@@ -91,7 +123,7 @@ enum RouteLinkParser {
                     if let coords = extractCoordinates(from: value) {
                         return coords
                     }
-                    return value
+                    return cleanSharedQueryString(value)
                 }
             }
         }
@@ -111,7 +143,7 @@ enum RouteLinkParser {
                 .replacingOccurrences(of: "+", with: " ")
                 .removingPercentEncoding ?? pathParts[placeIdx + 1]
             if !place.isEmpty {
-                return place
+                return cleanSharedQueryString(place)
             }
         }
         if let dirIdx = pathParts.firstIndex(of: "dir"), let last = pathParts.last, dirIdx < pathParts.count - 1 {
@@ -119,7 +151,7 @@ enum RouteLinkParser {
                 .replacingOccurrences(of: "+", with: " ")
                 .removingPercentEncoding ?? last
             if !dest.hasPrefix("@") && !dest.isEmpty {
-                return dest
+                return cleanSharedQueryString(dest)
             }
         }
 

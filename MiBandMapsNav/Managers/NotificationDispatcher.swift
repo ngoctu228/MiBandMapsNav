@@ -7,6 +7,9 @@ final class NotificationDispatcher: NSObject, ObservableObject {
     @Published private(set) var logs: [NotificationLogEntry] = []
     @Published private(set) var totalSentCount: Int = 0
 
+    private static let activeNotificationIdentifier = "active_nav_step"
+    private let maxLogCount = 10
+
     private var dispatchedMilestonesByStep: [Int: Set<AlertMilestone>] = [:]
     private var lastDispatchTimestamp: Date = .distantPast
     private let minimumCooldownSeconds: TimeInterval = 1.5
@@ -36,10 +39,17 @@ final class NotificationDispatcher: NSObject, ObservableObject {
         authorizationStatus = settings.authorizationStatus
     }
 
+    func clearLogs() {
+        logs.removeAll()
+        totalSentCount = 0
+    }
+
     func resetSession() {
         dispatchedMilestonesByStep.removeAll()
         lastDispatchTimestamp = .distantPast
+        clearLogs()
         center.removeAllPendingNotificationRequests()
+        center.removeDeliveredNotifications(withIdentifiers: [Self.activeNotificationIdentifier])
         center.removeAllDeliveredNotifications()
     }
 
@@ -47,6 +57,7 @@ final class NotificationDispatcher: NSObject, ObservableObject {
     func evaluateAndDispatch(
         step: NavigationStep,
         remainingMeters: Int,
+        remainingToDestinationMeters: Int? = nil,
         isNewStep: Bool,
         isArrived: Bool
     ) {
@@ -73,10 +84,13 @@ final class NotificationDispatcher: NSObject, ObservableObject {
         lastDispatchTimestamp = now
 
         let title = step.formattedBandTitle(remainingMeters: remainingMeters, isArrived: isArrived)
-        let body = step.formattedBandBody(remainingMeters: remainingMeters, isArrived: isArrived)
+        let body = step.formattedBandBody(
+            remainingMeters: remainingMeters,
+            remainingToDestinationMeters: remainingToDestinationMeters,
+            isArrived: isArrived
+        )
 
         dispatchLocalNotification(
-            identifier: "nav_step_\(step.index)_\(milestone.rawValue)_\(Int(now.timeIntervalSince1970))",
             title: title,
             body: body,
             milestoneLabel: milestone.displayName
@@ -84,10 +98,9 @@ final class NotificationDispatcher: NSObject, ObservableObject {
     }
 
     func sendTestNotification() {
-        let title = "⬅️ 150m • Rẽ trái Lê Văn Lương"
-        let body = "Test ANCS: Mi Band 8 Pro sẽ rung và hiển thị thẻ chỉ đường này."
+        let title = "⬅️ 150m • RẼ TRÁI"
+        let body = "Vào: Lê Văn Lương • Đích 1.2km"
         dispatchLocalNotification(
-            identifier: "nav_test_\(Int(Date().timeIntervalSince1970))",
             title: title,
             body: body,
             milestoneLabel: "Test Push"
@@ -114,7 +127,6 @@ final class NotificationDispatcher: NSObject, ObservableObject {
     }
 
     private func dispatchLocalNotification(
-        identifier: String,
         title: String,
         body: String,
         milestoneLabel: String
@@ -126,27 +138,39 @@ final class NotificationDispatcher: NSObject, ObservableObject {
         content.interruptionLevel = .active
         content.threadIdentifier = "miband-navigation-turn"
 
-        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-
-        // Keep Notification Center clean so the wrist always surfaces the newest turn instruction.
+        // Clear any previous navigation notifications on iPhone so Notification Center stays clean
+        // and the fixed identifier triggers a fresh ANCS alert on Mi Band 8 Pro.
+        center.removePendingNotificationRequests(withIdentifiers: [Self.activeNotificationIdentifier])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.activeNotificationIdentifier])
         center.removeAllDeliveredNotifications()
 
-        center.add(request) { [weak self] error in
-            guard error == nil else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.totalSentCount += 1
-                self.logs.insert(
-                    NotificationLogEntry(
-                        timestamp: Date(),
-                        title: title,
-                        body: body,
-                        milestoneLabel: milestoneLabel
-                    ),
-                    at: 0
-                )
-                if self.logs.count > 30 {
-                    self.logs.removeLast(self.logs.count - 30)
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard let self else { return }
+
+            let request = UNNotificationRequest(
+                identifier: Self.activeNotificationIdentifier,
+                content: content,
+                trigger: nil
+            )
+
+            self.center.add(request) { [weak self] error in
+                guard error == nil else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.totalSentCount += 1
+                    self.logs.insert(
+                        NotificationLogEntry(
+                            timestamp: Date(),
+                            title: title,
+                            body: body,
+                            milestoneLabel: milestoneLabel
+                        ),
+                        at: 0
+                    )
+                    if self.logs.count > self.maxLogCount {
+                        self.logs.removeLast(self.logs.count - self.maxLogCount)
+                    }
                 }
             }
         }

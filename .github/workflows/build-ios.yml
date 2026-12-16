@@ -50,21 +50,22 @@ jobs:
 
       - name: Package Unsigned .ipa
         run: |
-          APP_PATH="$PWD/build/MiBandMapsNav.xcarchive/Products/Applications/MiBandMapsNav.app"
+          REPO_ROOT="$PWD"
+          APP_PATH="$REPO_ROOT/build/MiBandMapsNav.xcarchive/Products/Applications/MiBandMapsNav.app"
           if [ ! -d "$APP_PATH" ]; then
             echo "Error: MiBandMapsNav.app not found at $APP_PATH"
             exit 1
           fi
 
-          mkdir -p "$PWD/build/ipa/Payload"
-          cp -R "$APP_PATH" "$PWD/build/ipa/Payload/"
+          mkdir -p "$REPO_ROOT/build/ipa/Payload"
+          cp -R "$APP_PATH" "$REPO_ROOT/build/ipa/Payload/"
 
-          cd "$PWD/build/ipa"
-          zip -r -y "$PWD/build/MiBandMapsNav.ipa" Payload
+          cd "$REPO_ROOT/build/ipa"
+          zip -r -y "$REPO_ROOT/build/MiBandMapsNav.ipa" Payload
 
           echo "Packaged IPA contents:"
-          unzip -l "$PWD/build/MiBandMapsNav.ipa"
-          ls -lh "$PWD/build/MiBandMapsNav.ipa"
+          unzip -l "$REPO_ROOT/build/MiBandMapsNav.ipa"
+          ls -lh "$REPO_ROOT/build/MiBandMapsNav.ipa"
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4

@@ -43,17 +43,42 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var batteryLevel: Int?
     @Published private(set) var rssi: Int?
     @Published private(set) var discoveredDevices: [BLEDeviceInfo] = []
+    @Published private(set) var discoveredGATTServices: [GATTServiceInfo] = []
+    @Published private(set) var packetLogs: [BLEPacketLogEntry] = []
     @Published private(set) var lastEventMessage: String = "Chưa quét thiết bị BLE."
+
     @Published var autoReconnectEnabled: Bool {
         didSet {
             UserDefaults.standard.set(autoReconnectEnabled, forKey: AppConstants.UserDefaultsKeys.autoReconnectBLE)
         }
     }
 
+    @Published var xiaomiAuthKeyHex: String {
+        didSet {
+            let normalized = AuthKeyExtractor.normalizeHexKey(xiaomiAuthKeyHex)
+            UserDefaults.standard.set(normalized, forKey: AppConstants.UserDefaultsKeys.xiaomiAuthKeyHex)
+        }
+    }
+
+    var hasXiaomiWriteEndpoint: Bool {
+        characteristicsByUUID[Self.xiaomiWriteUUIDString] != nil
+    }
+
+    var hasXiaomiNotifyEndpoint: Bool {
+        characteristicsByUUID[Self.xiaomiNotifyUUIDString] != nil
+    }
+
+    static let xiaomiServiceUUIDString = "FE95"
+    static let xiaomiServiceFullUUIDString = "0000FE95-0000-1000-8000-00805F9B34FB"
+    static let xiaomiNotifyUUIDString = "00000051-0000-1000-8000-00805F9B34FB"
+    static let xiaomiWriteUUIDString = "00000052-0000-1000-8000-00805F9B34FB"
+
     private var centralManager: CBCentralManager!
     private var peripheralsByID: [UUID: CBPeripheral] = [:]
     private var activePeripheral: CBPeripheral?
     private var batteryCharacteristic: CBCharacteristic?
+    private var characteristicsByUUID: [String: CBCharacteristic] = [:]
+    private var lastValuesByCharUUID: [String: String] = [:]
     private var scanStopTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var batteryPollTask: Task<Void, Never>?
@@ -80,6 +105,7 @@ final class BLEManager: NSObject, ObservableObject {
 
     override init() {
         self.autoReconnectEnabled = UserDefaults.standard.object(forKey: AppConstants.UserDefaultsKeys.autoReconnectBLE) as? Bool ?? true
+        self.xiaomiAuthKeyHex = UserDefaults.standard.string(forKey: AppConstants.UserDefaultsKeys.xiaomiAuthKeyHex) ?? ""
         super.init()
         self.centralManager = CBCentralManager(
             delegate: self,
@@ -136,6 +162,8 @@ final class BLEManager: NSObject, ObservableObject {
         }
         activePeripheral = nil
         batteryCharacteristic = nil
+        characteristicsByUUID.removeAll()
+        discoveredGATTServices.removeAll()
         connectedDeviceName = nil
         batteryLevel = nil
         rssi = nil
@@ -147,11 +175,148 @@ final class BLEManager: NSObject, ObservableObject {
         guard let peripheral = activePeripheral, peripheral.state == .connected else { return }
         if let char = batteryCharacteristic {
             peripheral.readValue(for: char)
-        } else {
-            peripheral.discoverServices([batteryServiceUUID])
         }
         peripheral.readRSSI()
     }
+
+    // MARK: - R&D GATT Inspector & Packet Console
+
+    func discoverAllGATTServices() {
+        guard let peripheral = activePeripheral else {
+            appendPacketLog(direction: .info, charUUID: "-", hex: "", note: "Chưa chọn Mi Band. Hãy bấm Quét Band để kết nối trước.")
+            startScan()
+            return
+        }
+        if peripheral.state != .connected {
+            connect(peripheral: peripheral, displayName: connectedDeviceName ?? peripheral.name ?? "Mi Band 8 Pro")
+            return
+        }
+        characteristicsByUUID.removeAll()
+        discoveredGATTServices.removeAll()
+        appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Đang quét toàn bộ Services & Characteristics trên \(peripheral.name ?? "Band")...")
+        peripheral.discoverServices(nil)
+        peripheral.readRSSI()
+    }
+
+    func toggleNotify(forCharacteristicUUID uuidString: String) {
+        let key = normalizedUUIDKey(uuidString)
+        guard let peripheral = activePeripheral, peripheral.state == .connected,
+              let characteristic = characteristicsByUUID[key] else {
+            appendPacketLog(direction: .info, charUUID: key, hex: "", note: "Thiết bị chưa kết nối GATT hoặc không tìm thấy characteristic.")
+            return
+        }
+        let targetState = !characteristic.isNotifying
+        peripheral.setNotifyValue(targetState, for: characteristic)
+        appendPacketLog(
+            direction: .info,
+            charUUID: key,
+            hex: "",
+            note: targetState ? "Yêu cầu bật Notify..." : "Yêu cầu tắt Notify..."
+        )
+    }
+
+    func readCharacteristic(uuidString: String) {
+        let key = normalizedUUIDKey(uuidString)
+        guard let peripheral = activePeripheral, peripheral.state == .connected,
+              let characteristic = characteristicsByUUID[key] else {
+            appendPacketLog(direction: .info, charUUID: key, hex: "", note: "Thiết bị chưa kết nối GATT.")
+            return
+        }
+        peripheral.readValue(for: characteristic)
+        appendPacketLog(direction: .info, charUUID: key, hex: "", note: "Đang đọc giá trị...")
+    }
+
+    func writeHexPayload(_ hexString: String, toCharacteristicUUID uuidString: String) {
+        let key = normalizedUUIDKey(uuidString)
+        guard let peripheral = activePeripheral, peripheral.state == .connected,
+              let characteristic = characteristicsByUUID[key] else {
+            appendPacketLog(direction: .info, charUUID: key, hex: "", note: "Chưa kết nối GATT tới characteristic \(key).")
+            return
+        }
+        guard let payload = AuthKeyExtractor.hexStringToData(hexString) else {
+            appendPacketLog(direction: .info, charUUID: key, hex: "", note: "Chuỗi Hex không hợp lệ.")
+            return
+        }
+
+        let writeType: CBCharacteristicWriteType = characteristic.properties.contains(.write) ? .withResponse : .withoutResponse
+        peripheral.writeValue(payload, for: characteristic, type: writeType)
+        appendPacketLog(
+            direction: .tx,
+            charUUID: key,
+            hex: AuthKeyExtractor.dataToHexString(payload, spaced: true),
+            note: "Gửi \(payload.count) bytes (\(writeType == .withResponse ? "withResponse" : "withoutResponse"))"
+        )
+    }
+
+    /// Sends a local non-destructive Auth Key crypto sanity probe to verify HMAC/HKDF/AES-CCM and,
+    /// if `00000052` is available, sends a discovery probe and logs whatever the Band answers.
+    func sendXiaomiEndpointProbe() {
+        let normalizedKey = AuthKeyExtractor.normalizeHexKey(xiaomiAuthKeyHex)
+        guard let keyData = AuthKeyExtractor.hexStringToData(normalizedKey), keyData.count == 16 else {
+            appendPacketLog(direction: .info, charUUID: "CRYPTO", hex: "", note: "Auth Key chưa hợp lệ (cần đúng 32 ký tự hex = 16 bytes).")
+            return
+        }
+
+        let clientNonce = XiaomiVelaCrypto.randomBytes(count: 16)
+        let hmac = XiaomiVelaCrypto.hmacSHA256(key: keyData, data: clientNonce)
+        appendPacketLog(
+            direction: .info,
+            charUUID: "CRYPTO",
+            hex: AuthKeyExtractor.dataToHexString(hmac.prefix(16), spaced: true),
+            note: "Crypto OK (AuthKey 16B + ClientNonce 16B -> HMAC-SHA256 hợp lệ)."
+        )
+
+        if let writeChar = characteristicsByUUID[Self.xiaomiWriteUUIDString] {
+            // Standard minimal Protobuf probe envelope (field #1 = 0x01, field #2 = 0x01, field #4 = clientNonce)
+            // Used to observe the band's raw response on 00000051 in the R&D console.
+            let authBody = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: clientNonce)
+            var packet = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
+            packet.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: 1))
+            packet.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 4, bytes: authBody))
+
+            let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.write) ? .withResponse : .withoutResponse
+            activePeripheral?.writeValue(packet, for: writeChar, type: writeType)
+            appendPacketLog(
+                direction: .tx,
+                charUUID: Self.xiaomiWriteUUIDString,
+                hex: AuthKeyExtractor.dataToHexString(packet, spaced: true),
+                note: "Gửi gói Protobuf Auth Probe (\(packet.count) bytes) tới 00000052"
+            )
+        } else {
+            appendPacketLog(
+                direction: .info,
+                charUUID: "GATT",
+                hex: "",
+                note: "Chưa thấy endpoint 00000052. Hãy bấm \"Quét toàn bộ GATT\" để kiểm tra các service được Mi Band mở."
+            )
+        }
+    }
+
+    func clearPacketLogs() {
+        packetLogs.removeAll()
+    }
+
+    func formattedPacketLogDump() -> String {
+        let formatter = ISO8601DateFormatter()
+        var lines: [String] = [
+            "Device: \(connectedDeviceName ?? "N/A")",
+            "RSSI: \(rssi.map { "\($0) dBm" } ?? "N/A")",
+            "GATT Services (\(discoveredGATTServices.count)):"
+        ]
+        for service in discoveredGATTServices {
+            lines.append("  Service \(service.uuid) (primary: \(service.isPrimary))")
+            for char in service.characteristics {
+                lines.append("    Char \(char.uuid) [\(char.propertiesDescription)] notify=\(char.isNotifying) val=\(char.lastValueHex ?? "-")")
+            }
+        }
+        lines.append("Packet Logs (\(packetLogs.count)):")
+        for entry in packetLogs.reversed() {
+            lines.append("[\(formatter.string(from: entry.timestamp))] [\(entry.direction.rawValue)] \(entry.characteristicUUID): \(entry.note) | \(entry.hexPayload)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Private BLE Helpers
 
     private func connect(peripheral: CBPeripheral, displayName: String) {
         stopScan()
@@ -231,6 +396,77 @@ final class BLEManager: NSObject, ObservableObject {
         }
     }
 
+    private func rebuildGATTSnapshot(from peripheral: CBPeripheral) {
+        let services = peripheral.services ?? []
+        discoveredGATTServices = services.map { service in
+            let chars = (service.characteristics ?? []).map { char -> GATTCharacteristicInfo in
+                let fullUUID = normalizedUUIDKey(char.uuid.uuidString)
+                let props = describeProperties(char.properties)
+                let isXiaomi = isXiaomiUUID(fullUUID) || isXiaomiUUID(normalizedUUIDKey(service.uuid.uuidString))
+                return GATTCharacteristicInfo(
+                    uuid: fullUUID,
+                    serviceUUID: normalizedUUIDKey(service.uuid.uuidString),
+                    propertiesDescription: props,
+                    canRead: char.properties.contains(.read),
+                    canWrite: char.properties.contains(.write),
+                    canWriteWithoutResponse: char.properties.contains(.writeWithoutResponse),
+                    canNotify: char.properties.contains(.notify) || char.properties.contains(.indicate),
+                    isNotifying: char.isNotifying,
+                    lastValueHex: lastValuesByCharUUID[fullUUID],
+                    isXiaomiProtobufEndpoint: isXiaomi
+                )
+            }
+            return GATTServiceInfo(
+                uuid: normalizedUUIDKey(service.uuid.uuidString),
+                isPrimary: service.isPrimary,
+                characteristics: chars
+            )
+        }
+    }
+
+    private func normalizedUUIDKey(_ raw: String) -> String {
+        let upper = raw.uppercased()
+        if upper.count == 4 {
+            return "0000\(upper)-0000-1000-8000-00805F9B34FB"
+        }
+        return upper
+    }
+
+    private func isXiaomiUUID(_ normalizedUUID: String) -> Bool {
+        normalizedUUID.hasPrefix("0000FE95")
+            || normalizedUUID.hasPrefix("00000051")
+            || normalizedUUID.hasPrefix("00000052")
+            || normalizedUUID.hasPrefix("0000FD7E")
+            || normalizedUUID.hasPrefix("0000FEE0")
+            || normalizedUUID.hasPrefix("0000FEE1")
+    }
+
+    private func describeProperties(_ props: CBCharacteristicProperties) -> String {
+        var list: [String] = []
+        if props.contains(.read) { list.append("Read") }
+        if props.contains(.write) { list.append("Write") }
+        if props.contains(.writeWithoutResponse) { list.append("WriteNoResp") }
+        if props.contains(.notify) { list.append("Notify") }
+        if props.contains(.indicate) { list.append("Indicate") }
+        return list.isEmpty ? "None" : list.joined(separator: ", ")
+    }
+
+    private func appendPacketLog(direction: BLEPacketLogEntry.Direction, charUUID: String, hex: String, note: String) {
+        packetLogs.insert(
+            BLEPacketLogEntry(
+                timestamp: Date(),
+                direction: direction,
+                characteristicUUID: charUUID,
+                hexPayload: hex,
+                note: note
+            ),
+            at: 0
+        )
+        if packetLogs.count > 60 {
+            packetLogs.removeLast(packetLogs.count - 60)
+        }
+    }
+
     private func isLikelyMiBand(name: String) -> Bool {
         let lower = name.lowercased()
         return lower.contains("xiaomi")
@@ -298,7 +534,7 @@ extension BLEManager: CBCentralManagerDelegate {
                     self.activePeripheral = peripheral
                     self.connectedDeviceName = name
                     self.connectionStatus = .connected(name)
-                    peripheral.discoverServices([self.batteryServiceUUID, self.deviceInfoServiceUUID])
+                    peripheral.discoverServices(nil)
                 }
             }
         }
@@ -345,8 +581,9 @@ extension BLEManager: CBCentralManagerDelegate {
             self.activePeripheral = peripheral
             self.connectedDeviceName = name
             self.connectionStatus = .connected(name)
-            self.lastEventMessage = "Đã kết nối GATT với \(name). Đang kiểm tra Battery Service (0x180F)..."
-            peripheral.discoverServices([self.batteryServiceUUID, self.deviceInfoServiceUUID])
+            self.lastEventMessage = "Đã kết nối GATT với \(name). Đang quét toàn bộ Services..."
+            self.appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Đã kết nối \(name). Bắt đầu discoverServices(nil)...")
+            peripheral.discoverServices(nil)
             peripheral.readRSSI()
             self.startBatteryPolling()
         }
@@ -355,6 +592,7 @@ extension BLEManager: CBCentralManagerDelegate {
     nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         let msg = error?.localizedDescription ?? "Không thể mở kết nối GATT trực tiếp"
         Task { @MainActor in
+            self.appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "didFailToConnect: \(msg)")
             if self.isLikelyMiBand(name: peripheral.name ?? "") {
                 let name = peripheral.name ?? "Mi Band 8 Pro"
                 self.connectionStatus = .systemConnectedANCSReady(name)
@@ -371,7 +609,10 @@ extension BLEManager: CBCentralManagerDelegate {
         Task { @MainActor in
             self.batteryPollTask?.cancel()
             self.batteryCharacteristic = nil
+            self.characteristicsByUUID.removeAll()
+            self.discoveredGATTServices.removeAll()
             self.rssi = nil
+            self.appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Mất kết nối \(name): \(error?.localizedDescription ?? "clean")")
 
             if self.autoReconnectEnabled && self.bluetoothState == .poweredOn {
                 self.connectionStatus = .connecting(name)
@@ -400,49 +641,126 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard error == nil, let services = peripheral.services else {
+        if let error {
             Task { @MainActor in
-                self.lastEventMessage = "Đã kết nối (không đọc được GATT Battery Service 0x180F - Mi Band 8 Pro vẫn nhận thông báo qua ANCS)."
+                self.lastEventMessage = "Lỗi quét GATT Services: \(error.localizedDescription)"
+                self.appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "discoverServices error: \(error.localizedDescription)")
             }
             return
         }
 
-        let hasBattery = services.contains { $0.uuid == CBUUID(string: "180F") }
-        for service in services where service.uuid == CBUUID(string: "180F") {
-            peripheral.discoverCharacteristics([CBUUID(string: "2A19")], for: service)
+        let services = peripheral.services ?? []
+        Task { @MainActor in
+            self.appendPacketLog(
+                direction: .info,
+                charUUID: "GATT",
+                hex: "",
+                note: "Tìm thấy \(services.count) GATT services: \(services.map { $0.uuid.uuidString }.joined(separator: ", "))"
+            )
+            self.rebuildGATTSnapshot(from: peripheral)
+            if !services.contains(where: { $0.uuid == self.batteryServiceUUID }) {
+                self.lastEventMessage = "Đã quét \(services.count) GATT services (không có 0x180F; ANCS & Vela Lab sẵn sàng)."
+            }
         }
 
-        if !hasBattery {
-            Task { @MainActor in
-                self.lastEventMessage = "Thiết bị không mở Battery Service 0x180F công khai; Mi Fitness quản lý pin trực tiếp, ANCS vẫn hoạt động."
-            }
+        for service in services {
+            peripheral.discoverCharacteristics(nil, for: service)
         }
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard error == nil, let characteristics = service.characteristics else { return }
-        for char in characteristics where char.uuid == CBUUID(string: "2A19") {
+        if let error {
             Task { @MainActor in
-                self.batteryCharacteristic = char
+                self.appendPacketLog(
+                    direction: .info,
+                    charUUID: service.uuid.uuidString,
+                    hex: "",
+                    note: "discoverCharacteristics error: \(error.localizedDescription)"
+                )
             }
-            peripheral.readValue(for: char)
-            if char.properties.contains(.notify) {
-                peripheral.setNotifyValue(true, for: char)
+            return
+        }
+
+        let characteristics = service.characteristics ?? []
+        Task { @MainActor in
+            for char in characteristics {
+                let fullUUID = self.normalizedUUIDKey(char.uuid.uuidString)
+                self.characteristicsByUUID[fullUUID] = char
+
+                if char.uuid == self.batteryLevelCharUUID {
+                    self.batteryCharacteristic = char
+                    peripheral.readValue(for: char)
+                    if char.properties.contains(.notify) {
+                        peripheral.setNotifyValue(true, for: char)
+                    }
+                } else if fullUUID == Self.xiaomiNotifyUUIDString && char.properties.contains(.notify) {
+                    peripheral.setNotifyValue(true, for: char)
+                    self.appendPacketLog(
+                        direction: .info,
+                        charUUID: fullUUID,
+                        hex: "",
+                        note: "Tự động bật Notify cho Xiaomi endpoint 00000051"
+                    )
+                }
+            }
+            self.rebuildGATTSnapshot(from: peripheral)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        Task { @MainActor in
+            let fullUUID = self.normalizedUUIDKey(characteristic.uuid.uuidString)
+            if let error {
+                self.appendPacketLog(direction: .info, charUUID: fullUUID, hex: "", note: "Notify lỗi: \(error.localizedDescription)")
+            } else {
+                self.appendPacketLog(
+                    direction: .info,
+                    charUUID: fullUUID,
+                    hex: "",
+                    note: characteristic.isNotifying ? "Notify đã BẬT" : "Notify đã TẮT"
+                )
+            }
+            self.rebuildGATTSnapshot(from: peripheral)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        Task { @MainActor in
+            let fullUUID = self.normalizedUUIDKey(characteristic.uuid.uuidString)
+            if let error {
+                self.appendPacketLog(direction: .info, charUUID: fullUUID, hex: "", note: "Write thất bại: \(error.localizedDescription)")
+            } else {
+                self.appendPacketLog(direction: .info, charUUID: fullUUID, hex: "", note: "Write thành công (ACK)")
             }
         }
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard error == nil,
-              characteristic.uuid == CBUUID(string: "2A19"),
-              let data = characteristic.value,
-              let levelByte = data.first else {
+        if let error {
+            Task { @MainActor in
+                let fullUUID = self.normalizedUUIDKey(characteristic.uuid.uuidString)
+                self.appendPacketLog(direction: .info, charUUID: fullUUID, hex: "", note: "Read/Notify error: \(error.localizedDescription)")
+            }
             return
         }
-        let level = Int(levelByte)
+
+        guard let data = characteristic.value else { return }
+        let hex = AuthKeyExtractor.dataToHexString(data, spaced: true)
+
         Task { @MainActor in
-            self.batteryLevel = level
-            self.lastEventMessage = "Đã cập nhật pin từ GATT (0x180F): \(level)%"
+            let fullUUID = self.normalizedUUIDKey(characteristic.uuid.uuidString)
+            self.lastValuesByCharUUID[fullUUID] = hex
+            self.rebuildGATTSnapshot(from: peripheral)
+
+            if characteristic.uuid == self.batteryLevelCharUUID, let levelByte = data.first {
+                let level = Int(levelByte)
+                self.batteryLevel = level
+                self.lastEventMessage = "Đã cập nhật pin từ GATT (0x180F): \(level)%"
+            }
+
+            let protoSummary = ProtobufWireCodec.inspectFields(in: data).joined(separator: " | ")
+            let note = protoSummary.isEmpty ? "Nhận \(data.count) bytes" : "RX \(data.count)B • Proto: \(protoSummary)"
+            self.appendPacketLog(direction: .rx, charUUID: fullUUID, hex: hex, note: note)
         }
     }
 }

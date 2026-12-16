@@ -8,6 +8,12 @@ struct ContentView: View {
 
     @State private var showSettings = false
     @State private var showDevicePicker = false
+    @FocusState private var isAddressFocused: Bool
+
+    private func dismissKeyboard() {
+        isAddressFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
 
     var body: some View {
         NavigationStack {
@@ -21,18 +27,31 @@ struct ContentView: View {
                     recentNotificationLogsCard
                 }
                 .padding()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    dismissKeyboard()
+                }
             }
+            .scrollDismissesKeyboard(.immediately)
             .background(Color(.systemGroupedBackground))
             .navigationTitle("MiBand Maps Nav")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
+                        dismissKeyboard()
                         showSettings = true
                     } label: {
                         Image(systemName: "gearshape.fill")
                     }
                     .accessibilityLabel("Cài đặt")
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Xong") {
+                        dismissKeyboard()
+                    }
+                    .font(.body.weight(.semibold))
                 }
             }
             .sheet(isPresented: $showSettings) {
@@ -94,6 +113,7 @@ struct ContentView: View {
                 Spacer()
 
                 Button {
+                    dismissKeyboard()
                     bleManager.startScan()
                     showDevicePicker = true
                 } label: {
@@ -159,6 +179,7 @@ struct ContentView: View {
                     .font(.headline)
                 Spacer()
                 Button {
+                    dismissKeyboard()
                     if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
                         navigationManager.handleIncomingDestinationText(pasted)
                     }
@@ -173,7 +194,20 @@ struct ContentView: View {
             TextField("Nhập địa chỉ, tọa độ hoặc link maps.app.goo.gl...", text: $navigationManager.destinationInput, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...3)
-                .submitLabel(.go)
+                .focused($isAddressFocused)
+                .submitLabel(.done)
+                .onSubmit {
+                    dismissKeyboard()
+                }
+                .onChange(of: navigationManager.destinationInput) { newValue in
+                    // Multi-line TextField (axis: .vertical) inserts "\n" on Return; treat Return as Done & dismiss keyboard.
+                    if newValue.contains("\n") {
+                        navigationManager.destinationInput = newValue
+                            .replacingOccurrences(of: "\n", with: " ")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        dismissKeyboard()
+                    }
+                }
 
             Picker("Phương tiện", selection: $navigationManager.travelMode) {
                 ForEach(TravelMode.allCases) { mode in
@@ -192,6 +226,7 @@ struct ContentView: View {
             HStack(spacing: 10) {
                 if navigationManager.isNavigating {
                     Button(role: .destructive) {
+                        dismissKeyboard()
                         navigationManager.stopNavigation()
                     } label: {
                         Label("Dừng dẫn đường", systemImage: "stop.circle.fill")
@@ -201,6 +236,7 @@ struct ContentView: View {
                     .controlSize(.large)
                 } else {
                     Button {
+                        dismissKeyboard()
                         Task {
                             await navigationManager.startLiveNavigation()
                         }
@@ -222,6 +258,7 @@ struct ContentView: View {
             // Simulation & Instant ANCS Test Row
             HStack(spacing: 10) {
                 Button {
+                    dismissKeyboard()
                     if navigationManager.isSimulationMode {
                         navigationManager.stopNavigation()
                     } else {
@@ -240,6 +277,7 @@ struct ContentView: View {
                 .controlSize(.regular)
 
                 Button {
+                    dismissKeyboard()
                     Task {
                         if notificationDispatcher.authorizationStatus != .authorized {
                             _ = await notificationDispatcher.requestAuthorization()
@@ -285,13 +323,17 @@ struct ContentView: View {
                     Text(step.formattedBandTitle(remainingMeters: navigationManager.remainingMetersToTurn, isArrived: isArrived))
                         .font(.title3.weight(.bold))
                         .foregroundStyle(.white)
-                    Text(step.formattedBandBody(remainingMeters: navigationManager.remainingMetersToTurn, isArrived: isArrived))
+                    Text(step.formattedBandBody(
+                        remainingMeters: navigationManager.remainingMetersToTurn,
+                        remainingToDestinationMeters: navigationManager.remainingToDestinationMeters,
+                        isArrived: isArrived
+                    ))
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.88))
 
                     if let next = navigationManager.nextStep {
                         Divider().background(Color.white.opacity(0.25))
-                        Text("Tiếp theo: \(next.maneuver.emoji) \(next.instruction)")
+                        Text("Tiếp: \(next.maneuver.emoji) \(next.maneuver.bandActionUppercase) • \(next.cleanedStreetName)")
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.75))
                             .lineLimit(1)
@@ -309,12 +351,12 @@ struct ContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("⬅️ 150m • Rẽ trái Lê Văn Lương")
-                        .font(.headline)
+                    Text("⬅️ 150m • RẼ TRÁI")
+                        .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("Bấm \"Chạy thử\" hoặc \"Test Push\" để xem thông báo đẩy qua ANCS sang vòng tay.")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.75))
+                    Text("Vào: Lê Văn Lương • Đích 1.2km")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.82))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
@@ -386,21 +428,30 @@ struct ContentView: View {
     // MARK: - 5. Dispatched ANCS Logs
     private var recentNotificationLogsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("Lịch sử đẩy thông báo (ANCS)")
                     .font(.headline)
                 Spacer()
                 Text("Đã gửi: \(notificationDispatcher.totalSentCount)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+
+                if !notificationDispatcher.logs.isEmpty || notificationDispatcher.totalSentCount > 0 {
+                    Button("Xóa log") {
+                        notificationDispatcher.clearLogs()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
             }
 
             if notificationDispatcher.logs.isEmpty {
-                Text("Chưa có thông báo nào được gửi trong phiên này. Bộ lọc chống spam chỉ gửi tại mốc 300m, 100m, 30m và khi vừa qua ngã rẽ.")
+                Text("Chưa có thông báo nào được gửi trong phiên này. Tối đa 10 mục gần nhất sẽ được giữ lại và tự xóa khi bắt đầu chuyến mới.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(notificationDispatcher.logs.prefix(6)) { entry in
+                ForEach(notificationDispatcher.logs) { entry in
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
                             Text(entry.title)

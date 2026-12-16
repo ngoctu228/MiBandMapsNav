@@ -46,6 +46,12 @@ final class NavigationManager: NSObject, ObservableObject {
         return steps[next]
     }
 
+    var remainingToDestinationMeters: Int {
+        guard steps.indices.contains(currentStepIndex) else { return 0 }
+        let trailingMeters = steps.dropFirst(currentStepIndex + 1).reduce(0) { $0 + $1.distanceMeters }
+        return max(0, remainingMetersToTurn + trailingMeters)
+    }
+
     private let locationManager = CLLocationManager()
     private let notificationDispatcher: NotificationDispatcher
     private var simulationTask: Task<Void, Never>?
@@ -176,6 +182,7 @@ final class NavigationManager: NSObject, ObservableObject {
                     self.notificationDispatcher.evaluateAndDispatch(
                         step: step,
                         remainingMeters: 0,
+                        remainingToDestinationMeters: 0,
                         isNewStep: true,
                         isArrived: true
                     )
@@ -196,6 +203,7 @@ final class NavigationManager: NSObject, ObservableObject {
                     self.notificationDispatcher.evaluateAndDispatch(
                         step: step,
                         remainingMeters: distance,
+                        remainingToDestinationMeters: self.remainingToDestinationMeters,
                         isNewStep: tickIndex == 0,
                         isArrived: false
                     )
@@ -234,6 +242,7 @@ final class NavigationManager: NSObject, ObservableObject {
                 notificationDispatcher.evaluateAndDispatch(
                     step: first,
                     remainingMeters: first.distanceMeters,
+                    remainingToDestinationMeters: remainingToDestinationMeters,
                     isNewStep: true,
                     isArrived: first.maneuver == .arrive
                 )
@@ -263,6 +272,7 @@ final class NavigationManager: NSObject, ObservableObject {
                 notificationDispatcher.evaluateAndDispatch(
                     step: step,
                     remainingMeters: 0,
+                    remainingToDestinationMeters: 0,
                     isNewStep: true,
                     isArrived: true
                 )
@@ -288,6 +298,7 @@ final class NavigationManager: NSObject, ObservableObject {
             notificationDispatcher.evaluateAndDispatch(
                 step: newStep,
                 remainingMeters: newRemaining,
+                remainingToDestinationMeters: remainingToDestinationMeters,
                 isNewStep: true,
                 isArrived: isArrived
             )
@@ -300,6 +311,7 @@ final class NavigationManager: NSObject, ObservableObject {
         notificationDispatcher.evaluateAndDispatch(
             step: step,
             remainingMeters: remaining,
+            remainingToDestinationMeters: remainingToDestinationMeters,
             isNewStep: false,
             isArrived: false
         )

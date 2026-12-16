@@ -13,5 +13,6 @@ enum AppConstants {
         static let travelMode = "preferred_travel_mode"
         static let autoReconnectBLE = "auto_reconnect_ble"
         static let useAppleMapsFallback = "use_apple_maps_fallback"
+        static let xiaomiAuthKeyHex = "xiaomi_vela_auth_key_hex"
     }
 }

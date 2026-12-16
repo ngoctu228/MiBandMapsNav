@@ -16,11 +16,21 @@ struct MiBandMapsNavApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(
-                bleManager: bleManager,
-                notificationDispatcher: notificationDispatcher,
-                navigationManager: navigationManager
-            )
+            TabView {
+                ContentView(
+                    bleManager: bleManager,
+                    notificationDispatcher: notificationDispatcher,
+                    navigationManager: navigationManager
+                )
+                .tabItem {
+                    Label("Dẫn đường", systemImage: "location.north.fill")
+                }
+
+                VelaLabView(bleManager: bleManager)
+                    .tabItem {
+                        Label("Vela Lab", systemImage: "waveform.path.ecg")
+                    }
+            }
             .onOpenURL { url in
                 if let query = RouteLinkParser.parseCustomSchemeURL(url) {
                     navigationManager.handleIncomingDestinationText(query, autoStartIfPossible: false)

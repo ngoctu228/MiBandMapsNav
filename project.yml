@@ -38,6 +38,7 @@ targets:
     dependencies:
       - target: ShareExtension
         embed: true
+      - sdk: libsqlite3.tbd
 
   ShareExtension:
     type: app-extension

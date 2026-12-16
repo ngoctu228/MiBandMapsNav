@@ -169,10 +169,11 @@ enum GoogleDirectionsService {
                 ? step.polyline.points()[0].coordinate
                 : origin
             let maneuver = ManeuverType.from(googleManeuver: nil, instruction: step.instructions)
+            let cleanedStreet = StreetNameCleaner.clean(step.instructions)
             return NavigationStep(
                 index: index,
                 instruction: step.instructions,
-                streetName: "",
+                streetName: cleanedStreet,
                 maneuver: maneuver,
                 distanceMeters: max(10, Int(step.distance)),
                 startCoordinate: startCoord,
