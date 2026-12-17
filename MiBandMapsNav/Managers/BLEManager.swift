@@ -257,6 +257,8 @@ final class BLEManager: NSObject, ObservableObject {
     private var derivedDecryptionNoncePrefix: Data?
     private var txCounter: UInt32 = 0
     private var rxCounter: UInt32 = 0
+    private var authConfirmProbeTask: Task<Void, Never>?
+    private var didReceiveAuthConfirmReply = false
 
     private func makeCCMNonce(prefix: Data, counter: UInt32) -> Data {
         var nonce = Data()
@@ -363,6 +365,17 @@ final class BLEManager: NSObject, ObservableObject {
                 deriveMiWearSessionKeysIfReady(watchNonce: watchNonce, watchHmac: watchHmac)
                 return "Auth DeviceVerify {00 00 02 02} • watchNonce=\(AuthKeyExtractor.dataToHexString(watchNonce)) • \(fields)"
             }
+            // Detect AuthConfirm response: WearPacket #1=1, #2=27 (08 01 10 1b ...)
+            if body.count >= 4 && body[0] == 0x08 && body[1] == 0x01 && body[2] == 0x10 && body[3] == 0x1B {
+                didReceiveAuthConfirmReply = true
+                authConfirmProbeTask?.cancel()
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    self.sendEncryptedPing()
+                }
+                return "AuthConfirm REPLY OK {00 00 02 02} • \(fields)"
+            }
             return "Auth/Plain {00 00 02 02} • \(fields)"
         } else if encFlag == 0x01 {
             if let decKey = derivedDecryptionKey,
@@ -447,14 +460,43 @@ final class BLEManager: NSObject, ObservableObject {
             guard isMatch else { return }
         }
 
-        let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: encKey, data: phoneNonce + watchNonce)
-        sendAuthConfirm(phoneHmac: phoneHmac, formula: "hmac(encKey, phoneNonce+watchNonce)")
+        // Try multiple phoneHmac variants sequentially (800ms apart) until the band replies to {1, 27}
+        let variants: [(name: String, key: Data, data: Data)] = [
+            ("hmac(encKey, phoneNonce+watchNonce)", encKey, phoneNonce + watchNonce),
+            ("hmac(encKey, watchNonce+phoneNonce)", encKey, watchNonce + phoneNonce),
+            ("hmac(decKey, phoneNonce+watchNonce)", decKey, phoneNonce + watchNonce),
+            ("hmac(decKey, watchNonce+phoneNonce)", decKey, watchNonce + phoneNonce),
+            ("hmac(encKey, watchNonce)", encKey, watchNonce),
+            ("hmac(encKey, phoneNonce)", encKey, phoneNonce),
+            ("hmac(authKey, phoneNonce+watchNonce)", authKey, phoneNonce + watchNonce),
+            ("hmac(authKey, watchNonce+phoneNonce)", authKey, watchNonce + phoneNonce)
+        ]
 
-        // Automatically send a minimal encrypted ping (00 00 02 01) 500ms after AuthConfirm
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled, let self else { return }
-            self.sendEncryptedPing()
+        authConfirmProbeTask?.cancel()
+        didReceiveAuthConfirmReply = false
+        authConfirmProbeTask = Task { [weak self] in
+            for variant in variants {
+                guard !Task.isCancelled, let self else { return }
+                if self.didReceiveAuthConfirmReply {
+                    self.appendPacketLog(
+                        direction: .info,
+                        charUUID: "AUTH",
+                        hex: "",
+                        note: "Dừng dò phoneHmac: đã nhận phản hồi {1, 27} từ Band!"
+                    )
+                    return
+                }
+                let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: variant.key, data: variant.data)
+                self.sendAuthConfirm(phoneHmac: phoneHmac, formula: variant.name)
+                try? await Task.sleep(nanoseconds: 800_000_000)
+            }
+            guard !Task.isCancelled, let self, !self.didReceiveAuthConfirmReply else { return }
+            self.appendPacketLog(
+                direction: .info,
+                charUUID: "AUTH",
+                hex: "",
+                note: "Đã thử hết 8 biến thể phoneHmac nhưng Band chưa trả lời {1, 27}. Thử kiểm tra lại cấu trúc field #31."
+            )
         }
     }
 
