@@ -272,40 +272,37 @@ final class BLEManager: NSObject, ObservableObject {
         let accountField: Int
     }
 
-    // Nhóm 1 (ưu tiên) + 2 biến thể ECB chéo còn sót (toàn bộ gửi PLAIN 00 00 02 02):
+    // 6 biến thể đào sâu quanh [4/7] (bố cục đảo #1=HMAC 32B, #2=16B, toàn bộ gửi PLAIN 00 00 02 02):
     private static let authConfirmVariants: [AuthConfirmVariant] = [
-        // 1-2: Chỉ 1 field HMAC ở #1 (bỏ hoàn toàn 16B nonce)
+        // 1: Giữ HMAC(enc, phone+watch), đổi #2 sang watchNonce (check xem code=3 do phone+watch hay do phoneNonce)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, phone+watch)}",
-            layout: "hmac_only_f1", field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, phone+watch), #2=watchNonce}",
+            layout: "swapped", field1Source: "watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
+        // 2: Đổi key HMAC sang decKey
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, watch+phone)}",
-            layout: "hmac_only_f1", field1Source: "phone", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(dec, phone+watch), #2=phoneNonce}",
+            layout: "swapped", field1Source: "phone", hmacKeySource: "dec", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 3: Chỉ 1 field HMAC ở #2
+        // 3: Đổi key HMAC sang authKey
         AuthConfirmVariant(
-            name: "PLAIN #32 {#2=HMAC(enc, phone+watch)}",
-            layout: "hmac_only_f2", field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(auth, phone+watch), #2=phoneNonce}",
+            layout: "swapped", field1Source: "phone", hmacKeySource: "auth", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 4: Đảo thứ tự #1=HMAC, #2=phoneNonce
+        // 4: #2 = ECB(enc, phoneNonce)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, phone+watch), #2=phoneNonce}",
-            layout: "swapped", field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, phone+watch), #2=ECB(enc, phone)}",
+            layout: "swapped", field1Source: "ecb_enc_phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 5: Đảo thứ tự #1=HMAC(enc, watch+phone), #2=watchNonce
+        // 5: #2 = ECB(enc, watchNonce)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, watch+phone), #2=watchNonce}",
-            layout: "swapped", field1Source: "watch", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, phone+watch), #2=ECB(enc, watch)}",
+            layout: "swapped", field1Source: "ecb_enc_watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 6-7: 2 biến thể ECB(enc) chéo còn sót
+        // 6: #2 = phoneNonce XOR watchNonce
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=ECB(enc,watch), #2=HMAC(enc, phone+watch)}",
-            layout: "normal", field1Source: "ecb_enc_watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=ECB(enc,phone), #2=HMAC(enc, watch+phone)}",
-            layout: "normal", field1Source: "ecb_enc_phone", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, phone+watch), #2=phone^watch}",
+            layout: "swapped", field1Source: "xor", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         )
     ]
 
