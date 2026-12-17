@@ -272,37 +272,47 @@ final class BLEManager: NSObject, ObservableObject {
         let accountField: Int
     }
 
-    // 6 biến thể đào sâu quanh [4/7] (bố cục đảo #1=HMAC 32B, #2=16B, toàn bộ gửi PLAIN 00 00 02 02):
+    // 8 biến thể khóa cứng #1 = HMAC(enc, phone+watch) và dò 16B ứng viên cho field #2 (PLAIN 00 00 02 02):
     private static let authConfirmVariants: [AuthConfirmVariant] = [
-        // 1: Giữ HMAC(enc, phone+watch), đổi #2 sang watchNonce (check xem code=3 do phone+watch hay do phoneNonce)
+        // 1: ECB(authKey, watchNonce)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, phone+watch), #2=watchNonce}",
-            layout: "swapped", field1Source: "watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=ECB(auth, watch)}",
+            layout: "swapped", field1Source: "ecb_auth_watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 2: Đổi key HMAC sang decKey
+        // 2: ECB(authKey, phoneNonce)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(dec, phone+watch), #2=phoneNonce}",
-            layout: "swapped", field1Source: "phone", hmacKeySource: "dec", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=ECB(auth, phone)}",
+            layout: "swapped", field1Source: "ecb_auth_phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 3: Đổi key HMAC sang authKey
+        // 3: ECB(decKey, watchNonce)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(auth, phone+watch), #2=phoneNonce}",
-            layout: "swapped", field1Source: "phone", hmacKeySource: "auth", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=ECB(dec, watch)}",
+            layout: "swapped", field1Source: "ecb_dec_watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 4: #2 = ECB(enc, phoneNonce)
+        // 4: ECB(decKey, phoneNonce)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, phone+watch), #2=ECB(enc, phone)}",
-            layout: "swapped", field1Source: "ecb_enc_phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=ECB(dec, phone)}",
+            layout: "swapped", field1Source: "ecb_dec_phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 5: #2 = ECB(enc, watchNonce)
+        // 5: 16 byte tiếp theo từ HKDF okm[40..<56]
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, phone+watch), #2=ECB(enc, watch)}",
-            layout: "swapped", field1Source: "ecb_enc_watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=okm[40..55]}",
+            layout: "swapped", field1Source: "hkdf_tail16", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 6: #2 = phoneNonce XOR watchNonce
+        // 6: 16 byte đầu của watchHmac
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, phone+watch), #2=phone^watch}",
-            layout: "swapped", field1Source: "xor", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=watchHmac[:16]}",
+            layout: "swapped", field1Source: "watch_hmac16", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+        ),
+        // 7: 16 byte đầu của phoneHmac
+        AuthConfirmVariant(
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=phoneHmac[:16]}",
+            layout: "swapped", field1Source: "phone_hmac16", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+        ),
+        // 8: 16 byte 0x00
+        AuthConfirmVariant(
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=0x00*16}",
+            layout: "swapped", field1Source: "zeros", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         )
     ]
 
@@ -557,6 +567,22 @@ final class BLEManager: NSObject, ObservableObject {
             nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: encKey, block: watchNonce) ?? watchNonce
         case "ecb_enc_phone":
             nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: encKey, block: phoneNonce) ?? phoneNonce
+        case "ecb_auth_watch":
+            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: authKey, block: watchNonce) ?? watchNonce
+        case "ecb_auth_phone":
+            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: authKey, block: phoneNonce) ?? phoneNonce
+        case "ecb_dec_watch":
+            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: decKey, block: watchNonce) ?? watchNonce
+        case "ecb_dec_phone":
+            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: decKey, block: phoneNonce) ?? phoneNonce
+        case "hkdf_tail16":
+            nonceData = Data(okm[40..<56])
+        case "watch_hmac16":
+            nonceData = watchHmac.map { Data($0.prefix(16)) } ?? Data(repeating: 0, count: 16)
+        case "phone_hmac16":
+            nonceData = Data(phoneHmac.prefix(16))
+        case "zeros":
+            nonceData = Data(repeating: 0, count: 16)
         case "xor":
             nonceData = Data(zip(phoneNonce, watchNonce).map(^))
         default:
