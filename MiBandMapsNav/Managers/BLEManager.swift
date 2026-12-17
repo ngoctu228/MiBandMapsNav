@@ -167,6 +167,8 @@ final class BLEManager: NSObject, ObservableObject {
         connectedDeviceName = nil
         batteryLevel = nil
         rssi = nil
+        txCounter = 0
+        rxCounter = 0
         connectionStatus = .disconnected
         lastEventMessage = "Đã ngắt kết nối GATT. Lưu ý: ANCS của iOS vẫn hoạt động nếu Mi Band còn kết nối với Mi Fitness."
     }
@@ -248,8 +250,61 @@ final class BLEManager: NSObject, ObservableObject {
         )
     }
 
-    /// Sends a local non-destructive Auth Key crypto sanity probe to verify HMAC/HKDF/AES-CCM and,
-    /// if `00000052` is available, sends a discovery probe and logs whatever the Band answers.
+    private var pendingPhoneNonce: Data?
+    private var derivedEncryptionKey: Data?
+    private var derivedDecryptionKey: Data?
+    private var derivedEncryptionNoncePrefix: Data?
+    private var derivedDecryptionNoncePrefix: Data?
+    private var txCounter: UInt32 = 0
+    private var rxCounter: UInt32 = 0
+
+    private func makeCCMNonce(prefix: Data, counter: UInt32) -> Data {
+        var nonce = Data()
+        nonce.append(prefix) // 4 bytes
+        nonce.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // 4 bytes reserved
+        var leCounter = counter.littleEndian
+        withUnsafeBytes(of: &leCounter) { nonce.append(contentsOf: $0) } // 4 bytes
+        return nonce // Total 12 bytes
+    }
+
+    func sendEncryptedWearPacket(_ wearPacket: Data) {
+        guard let writeChar = characteristicsByUUID[Self.xiaomiWriteUUIDString],
+              let encKey = derivedEncryptionKey,
+              let noncePrefix = derivedEncryptionNoncePrefix else {
+            appendPacketLog(direction: .info, charUUID: "CRYPTO", hex: "", note: "Chưa có session key để gửi gói mã hóa.")
+            return
+        }
+
+        let nonce = makeCCMNonce(prefix: noncePrefix, counter: txCounter)
+        guard let (ciphertext, tag) = XiaomiVelaCrypto.aes128CCMEncrypt(
+            key: encKey,
+            nonce: nonce,
+            plaintext: wearPacket,
+            tagLength: 4
+        ) else {
+            appendPacketLog(direction: .info, charUUID: "CRYPTO", hex: "", note: "Mã hóa AES-CCM thất bại.")
+            return
+        }
+
+        // Header 00 00 02 01 + ciphertext + tag(4B)
+        var frame = Data([0x00, 0x00, 0x02, 0x01])
+        frame.append(ciphertext)
+        frame.append(tag)
+
+        let currentSeq = txCounter
+        txCounter &+= 1
+        let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.write) ? .withResponse : .withoutResponse
+        activePeripheral?.writeValue(frame, for: writeChar, type: writeType)
+        appendPacketLog(
+            direction: .tx,
+            charUUID: Self.xiaomiWriteUUIDString,
+            hex: AuthKeyExtractor.dataToHexString(frame, spaced: true),
+            note: "TX Encrypted #\(currentSeq) (\(frame.count)B)"
+        )
+    }
+
+    /// Sends Xiaomi Wear `{type=1, id=26}` AppVerify frame (`00 00 02 02 ...`) to `00000052`
+    /// and logs any `DeviceVerify` response on `00000051`.
     func sendXiaomiEndpointProbe() {
         let normalizedKey = AuthKeyExtractor.normalizeHexKey(xiaomiAuthKeyHex)
         guard let keyData = AuthKeyExtractor.hexStringToData(normalizedKey), keyData.count == 16 else {
@@ -257,39 +312,111 @@ final class BLEManager: NSObject, ObservableObject {
             return
         }
 
-        let clientNonce = XiaomiVelaCrypto.randomBytes(count: 16)
-        let hmac = XiaomiVelaCrypto.hmacSHA256(key: keyData, data: clientNonce)
-        appendPacketLog(
-            direction: .info,
-            charUUID: "CRYPTO",
-            hex: AuthKeyExtractor.dataToHexString(hmac.prefix(16), spaced: true),
-            note: "Crypto OK (AuthKey 16B + ClientNonce 16B -> HMAC-SHA256 hợp lệ)."
-        )
+        let phoneNonce = XiaomiVelaCrypto.randomBytes(count: 16)
+        self.pendingPhoneNonce = phoneNonce
+        self.txCounter = 0
+        self.rxCounter = 0
 
         if let writeChar = characteristicsByUUID[Self.xiaomiWriteUUIDString] {
-            // Standard minimal Protobuf probe envelope (field #1 = 0x01, field #2 = 0x01, field #4 = clientNonce)
-            // Used to observe the band's raw response on 00000051 in the R&D console.
-            let authBody = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: clientNonce)
-            var packet = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
-            packet.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: 1))
-            packet.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 4, bytes: authBody))
+            // Wire format observed on Xiaomi Smart Band 8 Pro E254:
+            // Header: 00 00 02 02 (unencrypted auth packet)
+            // WearPacket: #1(type)=1 (Account), #2(id)=26 (AppVerify), #3(payload)={ #30(appVerify)={ #1(phoneNonce)=16B } }
+            let appVerifyMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: phoneNonce)
+            let accountMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: 30, bytes: appVerifyMsg)
+
+            var wearPacket = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
+            wearPacket.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: 26))
+            wearPacket.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 3, bytes: accountMsg))
+
+            var frame = Data([0x00, 0x00, 0x02, 0x02])
+            frame.append(wearPacket)
 
             let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.write) ? .withResponse : .withoutResponse
-            activePeripheral?.writeValue(packet, for: writeChar, type: writeType)
+            activePeripheral?.writeValue(frame, for: writeChar, type: writeType)
             appendPacketLog(
                 direction: .tx,
                 charUUID: Self.xiaomiWriteUUIDString,
-                hex: AuthKeyExtractor.dataToHexString(packet, spaced: true),
-                note: "Gửi gói Protobuf Auth Probe (\(packet.count) bytes) tới 00000052"
+                hex: AuthKeyExtractor.dataToHexString(frame, spaced: true),
+                note: "Gửi AppVerify {1, 26} (\(frame.count)B) với phoneNonce=\(AuthKeyExtractor.dataToHexString(phoneNonce))"
             )
         } else {
             appendPacketLog(
                 direction: .info,
                 charUUID: "GATT",
                 hex: "",
-                note: "Chưa thấy endpoint 00000052. Hãy bấm \"Quét toàn bộ GATT\" để kiểm tra các service được Mi Band mở."
+                note: "Chưa thấy endpoint 00000052. Hãy bấm \"Quét toàn bộ GATT\" trước."
             )
         }
+    }
+
+    private func inspectIncomingXiaomiFrame(_ data: Data) -> String? {
+        guard data.count > 6, data[0] == 0x00, data[1] == 0x00, data[2] == 0x02 else {
+            return nil
+        }
+        let encFlag = data[3]
+        let body = Data(data.dropFirst(4))
+
+        if encFlag == 0x02 {
+            let fields = ProtobufWireCodec.inspectFields(in: body).joined(separator: " | ")
+            // Detect DeviceVerify response: `08 01 10 1a 1a ... fa 01 ... 0a 10 <watchNonce> 12 20 <watchHmac>`
+            if body.count >= 57,
+               let faRange = body.range(of: Data([0xFA, 0x01])),
+               let nonceMarker = body.range(of: Data([0x0A, 0x10]), options: [], in: faRange.upperBound..<body.endIndex),
+               nonceMarker.upperBound + 16 <= body.endIndex {
+                let watchNonce = Data(body[nonceMarker.upperBound..<(nonceMarker.upperBound + 16)])
+                deriveMiWearSessionKeysIfReady(watchNonce: watchNonce)
+                return "Auth Unencrypted {00 00 02 02} • watchNonce=\(AuthKeyExtractor.dataToHexString(watchNonce)) • \(fields)"
+            }
+            return "Auth/Plain {00 00 02 02} • \(fields)"
+        } else if encFlag == 0x01 {
+            if let decKey = derivedDecryptionKey,
+               let noncePrefix = derivedDecryptionNoncePrefix,
+               body.count > 4 {
+                let ciphertext = Data(body.dropLast(4))
+                let tag = Data(body.suffix(4))
+                let nonce = makeCCMNonce(prefix: noncePrefix, counter: rxCounter)
+                if let plaintext = XiaomiVelaCrypto.aes128CCMDecrypt(
+                    key: decKey,
+                    nonce: nonce,
+                    ciphertext: ciphertext,
+                    tag: tag
+                ) {
+                    let currentSeq = rxCounter
+                    rxCounter &+= 1
+                    let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
+                    return "Decrypted Frame #\(currentSeq) {00 00 02 01} • \(fields)"
+                }
+            }
+            return "Encrypted Frame {00 00 02 01} (\(body.count)B) [chưa giải mã được]"
+        }
+        return nil
+    }
+
+    private func deriveMiWearSessionKeysIfReady(watchNonce: Data) {
+        guard let phoneNonce = pendingPhoneNonce,
+              let authKey = AuthKeyExtractor.hexStringToData(xiaomiAuthKeyHex),
+              authKey.count == 16 else {
+            return
+        }
+        var salt = Data()
+        salt.append(phoneNonce)
+        salt.append(watchNonce)
+
+        let info = Data("miwear-auth".utf8)
+        let okm = XiaomiVelaCrypto.hkdfSHA256(ikm: authKey, salt: salt, info: info, outputByteCount: 64)
+        derivedDecryptionKey = Data(okm[0..<16])
+        derivedEncryptionKey = Data(okm[16..<32])
+        derivedDecryptionNoncePrefix = Data(okm[32..<36])
+        derivedEncryptionNoncePrefix = Data(okm[36..<40])
+        txCounter = 0
+        rxCounter = 0
+
+        appendPacketLog(
+            direction: .info,
+            charUUID: "HKDF",
+            hex: AuthKeyExtractor.dataToHexString(okm.prefix(40), spaced: true),
+            note: "Derived miwear-auth keys OK! encKey=\(AuthKeyExtractor.dataToHexString(okm[16..<32])) decKey=\(AuthKeyExtractor.dataToHexString(okm[0..<16]))"
+        )
     }
 
     func clearPacketLogs() {
@@ -612,6 +739,8 @@ extension BLEManager: CBCentralManagerDelegate {
             self.characteristicsByUUID.removeAll()
             self.discoveredGATTServices.removeAll()
             self.rssi = nil
+            self.txCounter = 0
+            self.rxCounter = 0
             self.appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Mất kết nối \(name): \(error?.localizedDescription ?? "clean")")
 
             if self.autoReconnectEnabled && self.bluetoothState == .poweredOn {
@@ -758,8 +887,9 @@ extension BLEManager: CBPeripheralDelegate {
                 self.lastEventMessage = "Đã cập nhật pin từ GATT (0x180F): \(level)%"
             }
 
-            let protoSummary = ProtobufWireCodec.inspectFields(in: data).joined(separator: " | ")
-            let note = protoSummary.isEmpty ? "Nhận \(data.count) bytes" : "RX \(data.count)B • Proto: \(protoSummary)"
+            let xiaomiFrameNote = self.inspectIncomingXiaomiFrame(data)
+            let protoSummary = xiaomiFrameNote ?? ProtobufWireCodec.inspectFields(in: data).joined(separator: " | ")
+            let note = protoSummary.isEmpty ? "Nhận \(data.count) bytes" : "RX \(data.count)B • \(protoSummary)"
             self.appendPacketLog(direction: .rx, charUUID: fullUUID, hex: hex, note: note)
         }
     }

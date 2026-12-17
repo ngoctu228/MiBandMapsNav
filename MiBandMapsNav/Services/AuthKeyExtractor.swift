@@ -11,7 +11,7 @@ struct ExtractedKeyCandidate: Identifiable, Equatable {
 enum AuthKeyExtractionError: LocalizedError {
     case fileAccessDenied
     case cannotOpenSQLite(String)
-    case noAuthKeyFound
+    case noAuthKeyFound(String)
 
     var errorDescription: String? {
         switch self {
@@ -19,8 +19,8 @@ enum AuthKeyExtractionError: LocalizedError {
             return "Không có quyền đọc file đã chọn từ Tệp/Filza."
         case .cannotOpenSQLite(let msg):
             return "Không mở được SQLite database: \(msg)"
-        case .noAuthKeyFound:
-            return "Không tìm thấy chuỗi encryptKey/authKey (32 ký tự hex) trong file này. Hãy kiểm tra đúng file manifest.sqlite trong MHWCahe/<user_id>/VirtualDevice_registerList/."
+        case .noAuthKeyFound(let diagnostic):
+            return "Không tìm thấy encryptKey trong file này.\n\(diagnostic)"
         }
     }
 }
@@ -61,7 +61,7 @@ enum AuthKeyExtractor {
         data.map { String(format: "%02x", $0) }.joined(separator: spaced ? " " : "")
     }
 
-    /// Reads Mi Fitness iOS `manifest.sqlite` (or other sqlite/plist exports) and extracts 32-hex `encryptKey` / `authKey`.
+    /// Reads Mi Fitness iOS `manifest.sqlite` or YYCache `data/*` blob files and extracts 32-hex `encryptKey` / `authKey`.
     static func extractFromImportedFile(at securityScopedURL: URL) throws -> [ExtractedKeyCandidate] {
         let hasAccess = securityScopedURL.startAccessingSecurityScopedResource()
         defer {
@@ -70,46 +70,47 @@ enum AuthKeyExtractor {
             }
         }
 
-        // Copy to app temp dir so SQLite can open cleanly without sandbox file-coordination locks.
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("imported_\(UUID().uuidString)_\(securityScopedURL.lastPathComponent)")
         defer {
             try? FileManager.default.removeItem(at: tempURL)
         }
 
+        let fileData: Data
         do {
-            let fileData = try Data(contentsOf: securityScopedURL)
+            fileData = try Data(contentsOf: securityScopedURL)
             try fileData.write(to: tempURL, options: .atomic)
         } catch {
             throw AuthKeyExtractionError.fileAccessDenied
         }
 
         var candidates: [ExtractedKeyCandidate] = []
+        var diagnostics: [String] = []
 
-        // 1. Try direct PropertyList / JSON / text scan first (in case user picked a .plist or .json)
-        if let rawData = try? Data(contentsOf: tempURL) {
-            candidates.append(contentsOf: scanDataBlob(rawData, sourceLabel: securityScopedURL.lastPathComponent))
-        }
+        // 1. Scan raw file directly (handles YYCache `data/<filename>` blobs, .plist, .json, .sqlite-wal)
+        candidates.append(contentsOf: scanDataBlob(fileData, sourceLabel: securityScopedURL.lastPathComponent))
+        candidates.append(contentsOf: carveEmbeddedBinaryPlists(in: fileData, sourceLabel: securityScopedURL.lastPathComponent))
 
-        // 2. Try SQLite inspection (handles `manifest.sqlite` with binary plist blobs in `registerList_*`)
-        if let sqliteResults = try? scanSQLiteDatabase(at: tempURL) {
-            candidates.append(contentsOf: sqliteResults)
+        // 2. Scan SQLite tables + blobs + YYCache `filename` references
+        if let sqliteScan = try? scanSQLiteDatabase(at: tempURL) {
+            candidates.append(contentsOf: sqliteScan.candidates)
+            diagnostics.append(contentsOf: sqliteScan.diagnostics)
         }
 
         // Deduplicate by authKeyHex while preserving order
         var seen = Set<String>()
-        let unique = candidates.filter { item in
-            let inserted = seen.insert(item.authKeyHex).inserted
-            return inserted
-        }
+        let unique = candidates.filter { seen.insert($0.authKeyHex).inserted }
 
         guard !unique.isEmpty else {
-            throw AuthKeyExtractionError.noAuthKeyFound
+            let diagSummary = diagnostics.isEmpty
+                ? "Kích thước file: \(fileData.count) bytes. Nếu đây là file SQLite dùng YYCache, hãy kiểm tra thư mục con data/ cùng cấp hoặc manifest.sqlite-wal trong Filza."
+                : diagnostics.joined(separator: "\n")
+            throw AuthKeyExtractionError.noAuthKeyFound(diagSummary)
         }
         return unique
     }
 
-    private static func scanSQLiteDatabase(at url: URL) throws -> [ExtractedKeyCandidate] {
+    private static func scanSQLiteDatabase(at url: URL) throws -> (candidates: [ExtractedKeyCandidate], diagnostics: [String]) {
         var db: OpaquePointer?
         let openResult = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil)
         guard openResult == SQLITE_OK, let db else {
@@ -131,6 +132,9 @@ enum AuthKeyExtractor {
         sqlite3_finalize(tablesStmt)
 
         var found: [ExtractedKeyCandidate] = []
+        var diagnostics: [String] = ["Bảng SQLite: \(tableNames.joined(separator: ", "))"]
+        var externalFileRefs: [String] = []
+
         for table in tableNames {
             let escaped = table.replacingOccurrences(of: "\"", with: "\"\"")
             let query = "SELECT * FROM \"\(escaped)\""
@@ -142,7 +146,9 @@ enum AuthKeyExtractor {
             defer { sqlite3_finalize(stmt) }
 
             let colCount = sqlite3_column_count(stmt)
+            var rowCount = 0
             while sqlite3_step(stmt) == SQLITE_ROW {
+                rowCount += 1
                 var rowHints: [String] = []
                 var rowBlobs: [(String, Data)] = []
 
@@ -153,8 +159,8 @@ enum AuthKeyExtractor {
                     case SQLITE_TEXT:
                         if let cText = sqlite3_column_text(stmt, col) {
                             let text = String(cString: cText)
-                            if colName.lowercased().contains("key") || colName.lowercased().contains("token"),
-                               isValidAuthKey(text) {
+                            let lowerCol = colName.lowercased()
+                            if (lowerCol.contains("key") || lowerCol.contains("token")) && isValidAuthKey(text) {
                                 found.append(
                                     ExtractedKeyCandidate(
                                         authKeyHex: normalizeHexKey(text),
@@ -162,6 +168,8 @@ enum AuthKeyExtractor {
                                         contextHint: rowHints.joined(separator: " • ")
                                     )
                                 )
+                            } else if lowerCol == "filename" && !text.isEmpty {
+                                externalFileRefs.append(text)
                             } else if let data = text.data(using: .utf8) {
                                 rowBlobs.append(("\(table).\(colName)", data))
                             }
@@ -184,9 +192,40 @@ enum AuthKeyExtractor {
                     let items = scanDataBlob(blob, sourceLabel: label, fallbackHint: rowHints.joined(separator: " • "))
                     found.append(contentsOf: items)
                 }
+
+                if rowCount <= 5 && !rowHints.isEmpty {
+                    diagnostics.append("Row \(rowCount): \(rowHints.joined(separator: ", "))")
+                }
             }
+            diagnostics.append("Tổng dòng (\(table)): \(rowCount)")
         }
-        return found
+
+        if !externalFileRefs.isEmpty {
+            diagnostics.append("YYCache trỏ tới file ngoài trong thư mục data/: \(externalFileRefs.prefix(5).joined(separator: ", ")) — hãy chọn file này trong Filza!")
+        }
+
+        return (found, diagnostics)
+    }
+
+    private static func carveEmbeddedBinaryPlists(in data: Data, sourceLabel: String) -> [ExtractedKeyCandidate] {
+        let magic = Data([0x62, 0x70, 0x6C, 0x69, 0x73, 0x74, 0x30, 0x30]) // "bplist00"
+        var results: [ExtractedKeyCandidate] = []
+        var searchStart = data.startIndex
+
+        while searchStart < data.endIndex,
+              let range = data.range(of: magic, options: [], in: searchStart..<data.endIndex) {
+            let maxEnd = min(data.endIndex, range.lowerBound + 131_072)
+            // Try page-aligned end (4096-byte WAL frames) and trimmed null padding
+            var slice = Data(data[range.lowerBound..<maxEnd])
+            while slice.last == 0x00 && slice.count > 40 {
+                slice.removeLast()
+            }
+            if let plist = try? PropertyListSerialization.propertyList(from: slice, options: [], format: nil) {
+                walkObject(plist, path: "\(sourceLabel)(wal-bplist)", contextHint: "", results: &results)
+            }
+            searchStart = range.upperBound
+        }
+        return results
     }
 
     private static func scanDataBlob(
@@ -196,36 +235,63 @@ enum AuthKeyExtractor {
     ) -> [ExtractedKeyCandidate] {
         var results: [ExtractedKeyCandidate] = []
 
-        // Try Binary/XML PropertyList (Mi Fitness iOS stores `registerList_*` blobs as bplist)
+        // 1. Binary/XML PropertyList (including NSKeyedArchiver `$objects`)
         if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) {
             walkObject(plist, path: sourceLabel, contextHint: fallbackHint, results: &results)
         }
 
-        // Try JSON
+        // 2. JSON
         if let json = try? JSONSerialization.jsonObject(with: data, options: []) {
             walkObject(json, path: sourceLabel, contextHint: fallbackHint, results: &results)
         }
 
-        // Fallback regex scan for `encryptKey` / `authKey` near a 32-hex string
-        if let ascii = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
-            let pattern = #"(?:encryptKey|encrypt_key|authKey|auth_key)[^0-9a-fA-F]{0,20}([0-9a-fA-F]{32})"#
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
-                let range = NSRange(ascii.startIndex..<ascii.endIndex, in: ascii)
-                for match in regex.matches(in: ascii, options: [], range: range) {
-                    if match.numberOfRanges >= 2, let r = Range(match.range(at: 1), in: ascii) {
-                        results.append(
-                            ExtractedKeyCandidate(
-                                authKeyHex: String(ascii[r]).lowercased(),
-                                sourceLabel: sourceLabel,
-                                contextHint: fallbackHint.isEmpty ? "Khớp regex encryptKey" : fallbackHint
-                            )
-                        )
-                    }
-                }
+        // 3. Raw UTF-8 / Latin1 text regex scan (catches NSKeyedArchiver strings & JSON fragments)
+        for encoding in [String.Encoding.utf8, String.Encoding.isoLatin1] {
+            guard let text = String(data: data, encoding: encoding) else { continue }
+
+            // Explicit key-value patterns (`encryptKey`, `authKey`, `token`)
+            let keyedPattern = #"(?:encryptKey|encrypt_key|authKey|auth_key|secretKey|token)[^0-9a-fA-F]{0,24}([0-9a-fA-F]{32})"#
+            extractRegexMatches(pattern: keyedPattern, in: text, sourceLabel: sourceLabel, hint: fallbackHint, results: &results)
+
+            // Also look for any standalone 32-hex token inside a plist/sqlite blob that isn't all zeros
+            if results.isEmpty {
+                let anyHex32Pattern = #"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])"#
+                extractRegexMatches(
+                    pattern: anyHex32Pattern,
+                    in: text,
+                    sourceLabel: "\(sourceLabel) (32-hex)",
+                    hint: fallbackHint.isEmpty ? "Chuỗi 32-hex phát hiện trong blob" : fallbackHint,
+                    results: &results
+                )
             }
         }
 
         return results
+    }
+
+    private static func extractRegexMatches(
+        pattern: String,
+        in text: String,
+        sourceLabel: String,
+        hint: String,
+        results: inout [ExtractedKeyCandidate]
+    ) {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in regex.matches(in: text, options: [], range: range) {
+            if match.numberOfRanges >= 2, let r = Range(match.range(at: 1), in: text) {
+                let hex = String(text[r]).lowercased()
+                if hex != String(repeating: "0", count: 32) && hex != String(repeating: "f", count: 32) {
+                    results.append(
+                        ExtractedKeyCandidate(
+                            authKeyHex: hex,
+                            sourceLabel: sourceLabel,
+                            contextHint: hint
+                        )
+                    )
+                }
+            }
+        }
     }
 
     private static func walkObject(
@@ -238,17 +304,50 @@ enum AuthKeyExtractor {
             let model = (dict["model"] as? String) ?? (dict["name"] as? String) ?? (dict["mac"] as? String)
             let localHint = [model, contextHint].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " • ")
 
-            for (key, value) in dict {
-                let lowerKey = key.lowercased()
-                if lowerKey.contains("encryptkey") || lowerKey.contains("encrypt_key") || lowerKey.contains("authkey") || lowerKey.contains("auth_key") {
-                    if let str = value as? String, isValidAuthKey(str) {
+            // Handle NSMutableDictionary archived by NSKeyedArchiver (`NS.keys` + `NS.objects`)
+            if let nsKeys = dict["NS.keys"] as? [Any],
+               let nsObjects = dict["NS.objects"] as? [Any],
+               nsKeys.count == nsObjects.count {
+                for (k, v) in zip(nsKeys, nsObjects) {
+                    if let keyName = String(describing: k) as String?,
+                       let valStr = v as? String,
+                       isValidAuthKey(valStr) {
                         results.append(
                             ExtractedKeyCandidate(
-                                authKeyHex: normalizeHexKey(str),
-                                sourceLabel: "\(path) -> \(key)",
+                                authKeyHex: normalizeHexKey(valStr),
+                                sourceLabel: "\(path) -> \(keyName)",
                                 contextHint: localHint
                             )
                         )
+                    }
+                }
+            }
+
+            for (key, value) in dict {
+                let lowerKey = key.lowercased()
+                if lowerKey.contains("encryptkey")
+                    || lowerKey.contains("encrypt_key")
+                    || lowerKey.contains("authkey")
+                    || lowerKey.contains("auth_key")
+                    || lowerKey == "token" {
+                    if let str = value as? String {
+                        if isValidAuthKey(str) {
+                            results.append(
+                                ExtractedKeyCandidate(
+                                    authKeyHex: normalizeHexKey(str),
+                                    sourceLabel: "\(path) -> \(key)",
+                                    contextHint: localHint
+                                )
+                            )
+                        } else if let decoded = Data(base64Encoded: str), decoded.count == 16 {
+                            results.append(
+                                ExtractedKeyCandidate(
+                                    authKeyHex: dataToHexString(decoded),
+                                    sourceLabel: "\(path) -> \(key) (Base64)",
+                                    contextHint: localHint
+                                )
+                            )
+                        }
                     } else if let rawData = value as? Data, rawData.count == 16 {
                         results.append(
                             ExtractedKeyCandidate(
@@ -262,13 +361,31 @@ enum AuthKeyExtractor {
                 walkObject(value, path: "\(path).\(key)", contextHint: localHint, results: &results)
             }
         } else if let array = obj as? [Any] {
+            // Handle NSKeyedArchiver `$objects` arrays where strings like `"encryptKey"` or JSON sit sequentially
             for (idx, item) in array.enumerated() {
+                if let str = item as? String {
+                    if isValidAuthKey(str) {
+                        let prevHint = (idx > 0 ? (array[idx - 1] as? String) : nil) ?? ""
+                        results.append(
+                            ExtractedKeyCandidate(
+                                authKeyHex: normalizeHexKey(str),
+                                sourceLabel: "\(path)[\(idx)]",
+                                contextHint: [prevHint, contextHint].filter { !$0.isEmpty }.joined(separator: " • ")
+                            )
+                        )
+                    } else if str.trimmingCharacters(in: .whitespaces).hasPrefix("{"),
+                              let jsonData = str.data(using: .utf8),
+                              let nestedJSON = try? JSONSerialization.jsonObject(with: jsonData) {
+                        walkObject(nestedJSON, path: "\(path)[\(idx)](json)", contextHint: contextHint, results: &results)
+                    }
+                }
                 walkObject(item, path: "\(path)[\(idx)]", contextHint: contextHint, results: &results)
             }
         } else if let data = obj as? Data, data.count >= 16 {
-            // Nested binary plist / JSON inside plist Data blob
             if let nestedPlist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) {
                 walkObject(nestedPlist, path: "\(path)(bplist)", contextHint: contextHint, results: &results)
+            } else if let nestedJSON = try? JSONSerialization.jsonObject(with: data, options: []) {
+                walkObject(nestedJSON, path: "\(path)(json)", contextHint: contextHint, results: &results)
             }
         }
     }
