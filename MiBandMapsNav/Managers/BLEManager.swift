@@ -425,17 +425,6 @@ final class BLEManager: NSObject, ObservableObject {
         txCounter = 0
         rxCounter = 0
 
-        if let watchHmac {
-            let expectedWatchHmac = XiaomiVelaCrypto.hmacSHA256(key: decKey, data: phoneNonce)
-            let matchStatus = (expectedWatchHmac == watchHmac) ? "OK" : "MISMATCH"
-            appendPacketLog(
-                direction: .info,
-                charUUID: "HMAC",
-                hex: AuthKeyExtractor.dataToHexString(watchHmac, spaced: true),
-                note: "watchHmac check: \(matchStatus) (expected=\(AuthKeyExtractor.dataToHexString(expectedWatchHmac)))"
-            )
-        }
-
         appendPacketLog(
             direction: .info,
             charUUID: "HKDF",
@@ -443,16 +432,46 @@ final class BLEManager: NSObject, ObservableObject {
             note: "Derived miwear-auth keys OK! encKey=\(AuthKeyExtractor.dataToHexString(encKey)) decKey=\(AuthKeyExtractor.dataToHexString(decKey))"
         )
 
-        sendAuthConfirm(encKey: encKey, watchNonce: watchNonce)
+        if let watchHmac {
+            let candidates: [(name: String, key: Data, data: Data, confirmKey: Data, confirmData: Data)] = [
+                ("hmac(decKey, phoneNonce)", decKey, phoneNonce, encKey, watchNonce),
+                ("hmac(encKey, phoneNonce)", encKey, phoneNonce, decKey, watchNonce),
+                ("hmac(decKey, watchNonce+phoneNonce)", decKey, watchNonce + phoneNonce, encKey, phoneNonce + watchNonce),
+                ("hmac(decKey, phoneNonce+watchNonce)", decKey, phoneNonce + watchNonce, encKey, watchNonce + phoneNonce),
+                ("hmac(authKey, phoneNonce)", authKey, phoneNonce, authKey, watchNonce),
+                ("hmac(authKey, watchNonce+phoneNonce)", authKey, watchNonce + phoneNonce, authKey, phoneNonce + watchNonce),
+                ("hmac(authKey, phoneNonce+watchNonce)", authKey, phoneNonce + watchNonce, authKey, watchNonce + phoneNonce)
+            ]
+
+            if let matched = candidates.first(where: { XiaomiVelaCrypto.hmacSHA256(key: $0.key, data: $0.data) == watchHmac }) {
+                appendPacketLog(
+                    direction: .info,
+                    charUUID: "HMAC",
+                    hex: AuthKeyExtractor.dataToHexString(watchHmac, spaced: true),
+                    note: "MATCH formula=\(matched.name)!"
+                )
+                let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: matched.confirmKey, data: matched.confirmData)
+                sendAuthConfirm(phoneHmac: phoneHmac, formula: matched.name)
+            } else {
+                appendPacketLog(
+                    direction: .info,
+                    charUUID: "HMAC",
+                    hex: AuthKeyExtractor.dataToHexString(watchHmac, spaced: true),
+                    note: "MISMATCH tất cả 7 công thức HMAC. Hãy kiểm tra lại Auth Key (32 ký tự hex)."
+                )
+            }
+        } else {
+            let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: encKey, data: watchNonce)
+            sendAuthConfirm(phoneHmac: phoneHmac, formula: "default hmac(encKey, watchNonce)")
+        }
     }
 
     /// Sends Step 2 `AuthConfirm {type=1, id=27}` to `00000052` so the band transitions to encrypted mode.
-    func sendAuthConfirm(encKey: Data, watchNonce: Data) {
+    func sendAuthConfirm(phoneHmac: Data, formula: String = "") {
         guard let writeChar = characteristicsByUUID[Self.xiaomiWriteUUIDString] else {
             appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Không tìm thấy 00000052 để gửi AuthConfirm.")
             return
         }
-        let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: encKey, data: watchNonce)
         // WearPacket: #1(type)=1 (Account), #2(id)=27 (AuthConfirm), #3(payload)={ #31(authConfirm)={ #1(phoneHmac)=32B } }
         let confirmMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: phoneHmac)
         let accountMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: 31, bytes: confirmMsg)
@@ -470,7 +489,7 @@ final class BLEManager: NSObject, ObservableObject {
             direction: .tx,
             charUUID: Self.xiaomiWriteUUIDString,
             hex: AuthKeyExtractor.dataToHexString(frame, spaced: true),
-            note: "Gửi AuthConfirm {1, 27} (\(frame.count)B) • phoneHmac=\(AuthKeyExtractor.dataToHexString(phoneHmac))"
+            note: "Gửi AuthConfirm {1, 27} (\(frame.count)B) [\(formula)] • phoneHmac=\(AuthKeyExtractor.dataToHexString(phoneHmac))"
         )
     }
 
