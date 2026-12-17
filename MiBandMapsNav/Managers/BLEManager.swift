@@ -271,76 +271,19 @@ final class BLEManager: NSObject, ObservableObject {
         let accountField: Int
     }
 
-    // [2/10] đã chứng minh Band parse được cấu trúc #32 {#1=16B, #2=32B} và trả mã lỗi 18 07
-    // (thay vì im lặng như #32 {#1=32B}). Vì vậy dò tập trung toàn bộ tổ hợp #1 (16B) x #2 (32B).
-    // Đã loại bỏ biến thể đã trả 18 07: PLAIN #32 {#1=phoneNonce, #2=HMAC(enc, phone+watch)}.
+    // 3 biến thể trọng tâm để phân biệt dứt điểm AuthConfirm ENC pass thật vs bị drop:
+    // 1) Tổ hợp chuẩn bị sót ở PLAIN (phoneNonce + HMAC(enc, phone+watch))
+    // 2) ENC 00000201 phone+watch + auto-Ping #1 sau 1.5s
+    // 3) ENC 00000201 watch+phone + auto-Ping #1 sau 1.5s
     private static let authConfirmVariants: [AuthConfirmVariant] = [
-        // 1. Đảo nonce HMAC giống công thức watchHmac (watch+phone), giữ #1=phoneNonce
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(enc, watch+phone)}",
-            field1Source: "phone", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(enc, phone+watch)}",
+            field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 2. Echo watchNonce + HMAC(enc, watch+phone)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=watchNonce, #2=HMAC(enc, watch+phone)}",
-            field1Source: "watch", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 3. Echo watchNonce + HMAC(enc, phone+watch)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=watchNonce, #2=HMAC(enc, phone+watch)}",
-            field1Source: "watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 4. Đổi sang decKey (phone+watch), #1=phoneNonce
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(dec, phone+watch)}",
-            field1Source: "phone", hmacKeySource: "dec", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 5. Đổi sang decKey (watch+phone), #1=phoneNonce
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(dec, watch+phone)}",
-            field1Source: "phone", hmacKeySource: "dec", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 6. Mirror hoàn toàn DeviceVerify (#31): #1=watchNonce, #2=HMAC(dec, watch+phone)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=watchNonce, #2=HMAC(dec, watch+phone)}",
-            field1Source: "watch", hmacKeySource: "dec", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 7. Echo watchNonce + HMAC(dec, phone+watch)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=watchNonce, #2=HMAC(dec, phone+watch)}",
-            field1Source: "watch", hmacKeySource: "dec", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 8. Dùng trực tiếp authKey (phone+watch)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(authKey, phone+watch)}",
-            field1Source: "phone", hmacKeySource: "auth", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 9. Dùng trực tiếp authKey (watch+phone)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(authKey, watch+phone)}",
-            field1Source: "phone", hmacKeySource: "auth", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 10. Dùng trực tiếp authKey + #1=watchNonce
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=watchNonce, #2=HMAC(authKey, watch+phone)}",
-            field1Source: "watch", hmacKeySource: "auth", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 11. #1 = AES-128-ECB(encKey, watchNonce) + HMAC(enc, watch+phone)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=ECB(enc,watch), #2=HMAC(enc, watch+phone)}",
-            field1Source: "ecb_enc_watch", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 12. #1 = AES-128-ECB(encKey, phoneNonce) + HMAC(enc, phone+watch)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=ECB(enc,phone), #2=HMAC(enc, phone+watch)}",
-            field1Source: "ecb_enc_phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 13. Mã hóa 00 00 02 01 với #32 {#1=phoneNonce, #2=HMAC(enc, phone+watch)}
         AuthConfirmVariant(
             name: "ENC 00000201 #32 {#1=phoneNonce, #2=HMAC(enc, phone+watch)}",
             field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: true, packetID: 27, accountField: 32
         ),
-        // 14. Mã hóa 00 00 02 01 với #32 {#1=phoneNonce, #2=HMAC(enc, watch+phone)}
         AuthConfirmVariant(
             name: "ENC 00000201 #32 {#1=phoneNonce, #2=HMAC(enc, watch+phone)}",
             field1Source: "phone", hmacKeySource: "enc", watchFirst: true, encrypted: true, packetID: 27, accountField: 32
@@ -400,6 +343,9 @@ final class BLEManager: NSObject, ObservableObject {
             appendPacketLog(direction: .info, charUUID: "CRYPTO", hex: "", note: "Auth Key chưa hợp lệ (cần đúng 32 ký tự hex = 16 bytes).")
             return
         }
+
+        authConfirmProbeTask?.cancel()
+        didReceiveAuthConfirmReply = false
 
         let phoneNonce = XiaomiVelaCrypto.randomBytes(count: 16)
         self.pendingPhoneNonce = phoneNonce
@@ -612,9 +558,15 @@ final class BLEManager: NSObject, ObservableObject {
                 direction: .info,
                 charUUID: "AUTH",
                 hex: "",
-                note: "[\(idx + 1)/\(Self.authConfirmVariants.count)] \(variant.name) • phoneHmac=\(AuthKeyExtractor.dataToHexString(phoneHmac))"
+                note: "[\(idx + 1)/\(Self.authConfirmVariants.count)] \(variant.name) • phoneHmac=\(AuthKeyExtractor.dataToHexString(phoneHmac)) (sẽ auto-Ping #1 sau 1.5s)"
             )
             sendEncryptedWearPacket(wearPacket)
+            authConfirmProbeTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, let self, !self.didReceiveAuthConfirmReply else { return }
+                self.appendPacketLog(direction: .info, charUUID: "AUTH", hex: "", note: "Auto-Ping #1 kiểm tra kênh mã hóa 00 00 02 01...")
+                self.sendEncryptedPing()
+            }
             return
         }
 
