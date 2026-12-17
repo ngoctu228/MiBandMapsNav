@@ -272,47 +272,37 @@ final class BLEManager: NSObject, ObservableObject {
         let accountField: Int
     }
 
-    // 8 biến thể khóa cứng #1 = HMAC(enc, phone+watch) và dò 16B ứng viên cho field #2 (PLAIN 00 00 02 02):
+    // 6 biến thể khóa cứng #1 = HMAC(enc, phone+watch) và mã hóa AES-128-CCM cho field #2 (encryptedDeviceInfo, PLAIN 00 00 02 02):
     private static let authConfirmVariants: [AuthConfirmVariant] = [
-        // 1: ECB(authKey, watchNonce)
+        // 1: deviceInfo tối giản (rỗng) mã hóa AES-128-CCM bằng encKey + encNoncePrefix (counter=0)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=ECB(auth, watch)}",
-            layout: "swapped", field1Source: "ecb_auth_watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=enc, cnt=0, empty)}",
+            layout: "swapped", field1Source: "ccm_enc_empty", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 2: ECB(authKey, phoneNonce)
+        // 2: deviceInfo {#1=1 (Android/iOS flag)} mã hóa AES-128-CCM bằng encKey + encNoncePrefix
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=ECB(auth, phone)}",
-            layout: "swapped", field1Source: "ecb_auth_phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=enc, cnt=0, {#1=1})}",
+            layout: "swapped", field1Source: "ccm_enc_type1", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 3: ECB(decKey, watchNonce)
+        // 3: deviceInfo {#1=2 (iOS)} mã hóa AES-128-CCM bằng encKey + encNoncePrefix
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=ECB(dec, watch)}",
-            layout: "swapped", field1Source: "ecb_dec_watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=enc, cnt=0, {#1=2})}",
+            layout: "swapped", field1Source: "ccm_enc_type2", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 4: ECB(decKey, phoneNonce)
+        // 4: deviceInfo {#1=0, #2=224.0} (phiên bản/OS tối giản) mã hóa AES-128-CCM bằng encKey + encNoncePrefix
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=ECB(dec, phone)}",
-            layout: "swapped", field1Source: "ecb_dec_phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=enc, cnt=0, {#1=0,#2=224.0})}",
+            layout: "swapped", field1Source: "ccm_enc_os", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 5: 16 byte tiếp theo từ HKDF okm[40..<56]
+        // 5: deviceInfo {#1=2} mã hóa AES-128-CCM bằng encKey + decNoncePrefix (phòng khi ngược prefix)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=okm[40..55]}",
-            layout: "swapped", field1Source: "hkdf_tail16", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=dec, cnt=0, {#1=2})}",
+            layout: "swapped", field1Source: "ccm_enc_dec_prefix", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 6: 16 byte đầu của watchHmac
+        // 6: deviceInfo {#1=2} mã hóa AES-128-CCM bằng encKey + encNoncePrefix (tag=4, counter=1)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=watchHmac[:16]}",
-            layout: "swapped", field1Source: "watch_hmac16", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 7: 16 byte đầu của phoneHmac
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=phoneHmac[:16]}",
-            layout: "swapped", field1Source: "phone_hmac16", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 8: 16 byte 0x00
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=0x00*16}",
-            layout: "swapped", field1Source: "zeros", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=enc, cnt=1, {#1=2})}",
+            layout: "swapped", field1Source: "ccm_enc_cnt1", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         )
     ]
 
@@ -559,32 +549,44 @@ final class BLEManager: NSObject, ObservableObject {
         let hmacInput = variant.watchFirst ? (watchNonce + phoneNonce) : (phoneNonce + watchNonce)
         let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: keyForPhone, data: hmacInput)
 
+        let encPrefix = Data(okm[36..<40])
+        let decPrefix = Data(okm[32..<36])
+
+        func encryptDeviceInfoCCM(key: Data, prefix: Data, counter: UInt32, plaintext: Data) -> Data {
+            let nonce = makeCCMNonce(prefix: prefix, counter: counter)
+            guard let (ct, tag) = XiaomiVelaCrypto.aes128CCMEncrypt(
+                key: key,
+                nonce: nonce,
+                plaintext: plaintext,
+                tagLength: 4
+            ) else {
+                return Data()
+            }
+            var out = Data()
+            out.append(ct)
+            out.append(tag)
+            return out
+        }
+
+        let devInfoType1 = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
+        let devInfoType2 = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 2)
+        var devInfoOS = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 0)
+        devInfoOS.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: Data("224.0".utf8)))
+
         let nonceData: Data
         switch variant.field1Source {
-        case "watch":
-            nonceData = watchNonce
-        case "ecb_enc_watch":
-            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: encKey, block: watchNonce) ?? watchNonce
-        case "ecb_enc_phone":
-            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: encKey, block: phoneNonce) ?? phoneNonce
-        case "ecb_auth_watch":
-            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: authKey, block: watchNonce) ?? watchNonce
-        case "ecb_auth_phone":
-            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: authKey, block: phoneNonce) ?? phoneNonce
-        case "ecb_dec_watch":
-            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: decKey, block: watchNonce) ?? watchNonce
-        case "ecb_dec_phone":
-            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: decKey, block: phoneNonce) ?? phoneNonce
-        case "hkdf_tail16":
-            nonceData = Data(okm[40..<56])
-        case "watch_hmac16":
-            nonceData = watchHmac.map { Data($0.prefix(16)) } ?? Data(repeating: 0, count: 16)
-        case "phone_hmac16":
-            nonceData = Data(phoneHmac.prefix(16))
-        case "zeros":
-            nonceData = Data(repeating: 0, count: 16)
-        case "xor":
-            nonceData = Data(zip(phoneNonce, watchNonce).map(^))
+        case "ccm_enc_empty":
+            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: encPrefix, counter: 0, plaintext: Data())
+        case "ccm_enc_type1":
+            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: encPrefix, counter: 0, plaintext: devInfoType1)
+        case "ccm_enc_type2":
+            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: encPrefix, counter: 0, plaintext: devInfoType2)
+        case "ccm_enc_os":
+            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: encPrefix, counter: 0, plaintext: devInfoOS)
+        case "ccm_enc_dec_prefix":
+            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: decPrefix, counter: 0, plaintext: devInfoType2)
+        case "ccm_enc_cnt1":
+            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: encPrefix, counter: 1, plaintext: devInfoType2)
         default:
             nonceData = phoneNonce
         }
