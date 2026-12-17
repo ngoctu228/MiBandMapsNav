@@ -263,101 +263,87 @@ final class BLEManager: NSObject, ObservableObject {
 
     private struct AuthConfirmVariant {
         let name: String
+        let field1Source: String // "phone" | "watch" | "ecb_enc_watch" | "ecb_enc_phone"
         let hmacKeySource: String // "enc" | "dec" | "auth"
         let watchFirst: Bool
+        let encrypted: Bool
         let packetID: UInt64
         let accountField: Int
-        let payloadBuilder: (_ phoneNonce: Data, _ phoneHmac: Data) -> Data
     }
 
+    // [2/10] đã chứng minh Band parse được cấu trúc #32 {#1=16B, #2=32B} và trả mã lỗi 18 07
+    // (thay vì im lặng như #32 {#1=32B}). Vì vậy dò tập trung toàn bộ tổ hợp #1 (16B) x #2 (32B).
+    // Đã loại bỏ biến thể đã trả 18 07: PLAIN #32 {#1=phoneNonce, #2=HMAC(enc, phone+watch)}.
     private static let authConfirmVariants: [AuthConfirmVariant] = [
-        // 1. Đảo thứ tự nonce (giống watchHmac: watchNonce + phoneNonce) trên #32 {#1=phoneHmac}
+        // 1. Đảo nonce HMAC giống công thức watchHmac (watch+phone), giữ #1=phoneNonce
         AuthConfirmVariant(
-            name: "PLAIN id=27 #32 {#1=HMAC(enc, watch+phone)}",
-            hmacKeySource: "enc", watchFirst: true, packetID: 27, accountField: 32,
-            payloadBuilder: { _, hmac in
-                ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: hmac)
-            }
+            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(enc, watch+phone)}",
+            field1Source: "phone", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 2. Mirror cấu trúc DeviceVerify (#31): {#1=phoneNonce, #2=phoneHmac}
+        // 2. Echo watchNonce + HMAC(enc, watch+phone)
         AuthConfirmVariant(
-            name: "PLAIN id=27 #32 {#1=phoneNonce, #2=HMAC(enc, phone+watch)}",
-            hmacKeySource: "enc", watchFirst: false, packetID: 27, accountField: 32,
-            payloadBuilder: { pNonce, hmac in
-                var m = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: pNonce)
-                m.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: hmac))
-                return m
-            }
+            name: "PLAIN #32 {#1=watchNonce, #2=HMAC(enc, watch+phone)}",
+            field1Source: "watch", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 3. Mirror DeviceVerify nhưng đảo nonce
+        // 3. Echo watchNonce + HMAC(enc, phone+watch)
         AuthConfirmVariant(
-            name: "PLAIN id=27 #32 {#1=phoneNonce, #2=HMAC(enc, watch+phone)}",
-            hmacKeySource: "enc", watchFirst: true, packetID: 27, accountField: 32,
-            payloadBuilder: { pNonce, hmac in
-                var m = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: pNonce)
-                m.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: hmac))
-                return m
-            }
+            name: "PLAIN #32 {#1=watchNonce, #2=HMAC(enc, phone+watch)}",
+            field1Source: "watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 4. HMAC chỉ nằm ở field #2
+        // 4. Đổi sang decKey (phone+watch), #1=phoneNonce
         AuthConfirmVariant(
-            name: "PLAIN id=27 #32 {#2=HMAC(enc, phone+watch)}",
-            hmacKeySource: "enc", watchFirst: false, packetID: 27, accountField: 32,
-            payloadBuilder: { _, hmac in
-                ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: hmac)
-            }
+            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(dec, phone+watch)}",
+            field1Source: "phone", hmacKeySource: "dec", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 5. Thêm field #2 rỗng (trường hợp nanopb yêu cầu field #2 tồn tại)
+        // 5. Đổi sang decKey (watch+phone), #1=phoneNonce
         AuthConfirmVariant(
-            name: "PLAIN id=27 #32 {#1=HMAC(enc, phone+watch), #2=empty}",
-            hmacKeySource: "enc", watchFirst: false, packetID: 27, accountField: 32,
-            payloadBuilder: { _, hmac in
-                var m = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: hmac)
-                m.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: Data()))
-                return m
-            }
+            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(dec, watch+phone)}",
+            field1Source: "phone", hmacKeySource: "dec", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 6. Dùng decKey thay cho encKey (phone+watch)
+        // 6. Mirror hoàn toàn DeviceVerify (#31): #1=watchNonce, #2=HMAC(dec, watch+phone)
         AuthConfirmVariant(
-            name: "PLAIN id=27 #32 {#1=HMAC(dec, phone+watch)}",
-            hmacKeySource: "dec", watchFirst: false, packetID: 27, accountField: 32,
-            payloadBuilder: { _, hmac in
-                ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: hmac)
-            }
+            name: "PLAIN #32 {#1=watchNonce, #2=HMAC(dec, watch+phone)}",
+            field1Source: "watch", hmacKeySource: "dec", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 7. Dùng decKey (watch+phone)
+        // 7. Echo watchNonce + HMAC(dec, phone+watch)
         AuthConfirmVariant(
-            name: "PLAIN id=27 #32 {#1=HMAC(dec, watch+phone)}",
-            hmacKeySource: "dec", watchFirst: true, packetID: 27, accountField: 32,
-            payloadBuilder: { _, hmac in
-                ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: hmac)
-            }
+            name: "PLAIN #32 {#1=watchNonce, #2=HMAC(dec, phone+watch)}",
+            field1Source: "watch", hmacKeySource: "dec", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 8. Dùng trực tiếp authKey 16B
+        // 8. Dùng trực tiếp authKey (phone+watch)
         AuthConfirmVariant(
-            name: "PLAIN id=27 #32 {#1=HMAC(authKey, phone+watch)}",
-            hmacKeySource: "auth", watchFirst: false, packetID: 27, accountField: 32,
-            payloadBuilder: { _, hmac in
-                ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: hmac)
-            }
+            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(authKey, phone+watch)}",
+            field1Source: "phone", hmacKeySource: "auth", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 9. #1=phoneHmac kèm #2=varint(1)
+        // 9. Dùng trực tiếp authKey (watch+phone)
         AuthConfirmVariant(
-            name: "PLAIN id=27 #32 {#1=HMAC(enc, phone+watch), #2=varint(1)}",
-            hmacKeySource: "enc", watchFirst: false, packetID: 27, accountField: 32,
-            payloadBuilder: { _, hmac in
-                var m = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: hmac)
-                m.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: 1))
-                return m
-            }
+            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(authKey, watch+phone)}",
+            field1Source: "phone", hmacKeySource: "auth", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
         ),
-        // 10. Field #34 (92 02) đề phòng firmware đánh số khác
+        // 10. Dùng trực tiếp authKey + #1=watchNonce
         AuthConfirmVariant(
-            name: "PLAIN id=27 #34 (92 02) {#1=HMAC(enc, phone+watch)}",
-            hmacKeySource: "enc", watchFirst: false, packetID: 27, accountField: 34,
-            payloadBuilder: { _, hmac in
-                ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: hmac)
-            }
+            name: "PLAIN #32 {#1=watchNonce, #2=HMAC(authKey, watch+phone)}",
+            field1Source: "watch", hmacKeySource: "auth", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
+        ),
+        // 11. #1 = AES-128-ECB(encKey, watchNonce) + HMAC(enc, watch+phone)
+        AuthConfirmVariant(
+            name: "PLAIN #32 {#1=ECB(enc,watch), #2=HMAC(enc, watch+phone)}",
+            field1Source: "ecb_enc_watch", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
+        ),
+        // 12. #1 = AES-128-ECB(encKey, phoneNonce) + HMAC(enc, phone+watch)
+        AuthConfirmVariant(
+            name: "PLAIN #32 {#1=ECB(enc,phone), #2=HMAC(enc, phone+watch)}",
+            field1Source: "ecb_enc_phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+        ),
+        // 13. Mã hóa 00 00 02 01 với #32 {#1=phoneNonce, #2=HMAC(enc, phone+watch)}
+        AuthConfirmVariant(
+            name: "ENC 00000201 #32 {#1=phoneNonce, #2=HMAC(enc, phone+watch)}",
+            field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: true, packetID: 27, accountField: 32
+        ),
+        // 14. Mã hóa 00 00 02 01 với #32 {#1=phoneNonce, #2=HMAC(enc, watch+phone)}
+        AuthConfirmVariant(
+            name: "ENC 00000201 #32 {#1=phoneNonce, #2=HMAC(enc, watch+phone)}",
+            field1Source: "phone", hmacKeySource: "enc", watchFirst: true, encrypted: true, packetID: 27, accountField: 32
         )
     ]
 
@@ -452,9 +438,9 @@ final class BLEManager: NSObject, ObservableObject {
         }
     }
 
-    private func inspectIncomingXiaomiFrame(_ data: Data) -> String? {
+    private func inspectIncomingXiaomiFrame(_ data: Data) -> (note: String?, postAction: (() -> Void)?) {
         guard data.count > 6, data[0] == 0x00, data[1] == 0x00, data[2] == 0x02 else {
-            return nil
+            return (nil, nil)
         }
         let encFlag = data[3]
         let body = Data(data.dropFirst(4))
@@ -463,27 +449,30 @@ final class BLEManager: NSObject, ObservableObject {
             let fields = ProtobufWireCodec.inspectFields(in: body).joined(separator: " | ")
             // Detect DeviceVerify response: `08 01 10 1a 1a ... fa 01 ... 0a 10 <watchNonce> 12 20 <watchHmac>`
             if let (watchNonce, watchHmac) = extractDeviceVerifyPayload(from: body) {
-                deriveMiWearSessionKeysIfReady(watchNonce: watchNonce, watchHmac: watchHmac)
-                return "Auth DeviceVerify {00 00 02 02} • watchNonce=\(AuthKeyExtractor.dataToHexString(watchNonce)) • \(fields)"
+                let note = "Auth DeviceVerify {00 00 02 02} • watchNonce=\(AuthKeyExtractor.dataToHexString(watchNonce)) • \(fields)"
+                return (note, { [weak self] in
+                    self?.deriveMiWearSessionKeysIfReady(watchNonce: watchNonce, watchHmac: watchHmac)
+                })
             }
-            // Detect AuthConfirm response: WearPacket #1=1, #2=27 (08 01 10 1b ...)
+            // 1. Check Account ERROR FIRST so `08 01 10 1b 1a 02 18 07` is NEVER mislabeled as OK!
+            if body.count >= 8 && body[0] == 0x08 && body[1] == 0x01 && body[2] == 0x10 && body[4] == 0x1A && body[5] == 0x02 && body[6] == 0x18 {
+                let errCode = body[7]
+                return ("Account ERROR (id=\(body[3]), code=\(errCode)) {00 00 02 02} • \(fields) [KHÔNG gửi Ping]", nil)
+            }
+            // 2. Real AuthConfirm response: WearPacket #1=1, #2=27 with non-error payload (e.g. #33 / 8a 02)
             if body.count >= 4 && body[0] == 0x08 && body[1] == 0x01 && body[2] == 0x10 && body[3] == 0x1B {
                 didReceiveAuthConfirmReply = true
                 authConfirmProbeTask?.cancel()
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                    guard !Task.isCancelled, let self else { return }
-                    self.sendEncryptedPing()
-                }
-                return "AuthConfirm REPLY OK {00 00 02 02} • \(fields)"
+                let note = "AuthConfirm REPLY OK {00 00 02 02} • \(fields)"
+                return (note, { [weak self] in
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        guard !Task.isCancelled, let self else { return }
+                        self.sendEncryptedPing()
+                    }
+                })
             }
-            // Detect Account error response: WearPacket #1=1, #2=<id>, #3={ #3=<errCode> } (e.g. 1a 02 18 08)
-            if body.count >= 8 && body[0] == 0x08 && body[1] == 0x01 && body[2] == 0x10 && body[4] == 0x1A && body[5] == 0x02 && body[6] == 0x18 {
-                didReceiveAuthConfirmReply = true
-                authConfirmProbeTask?.cancel()
-                return "Account ERROR (id=\(body[3]), code=\(body[7])) {00 00 02 02} • \(fields)"
-            }
-            return "Auth/Plain {00 00 02 02} • \(fields)"
+            return ("Auth/Plain {00 00 02 02} • \(fields)", nil)
         } else if encFlag == 0x01 {
             if let decKey = derivedDecryptionKey,
                let noncePrefix = derivedDecryptionNoncePrefix,
@@ -500,7 +489,7 @@ final class BLEManager: NSObject, ObservableObject {
                     let currentSeq = rxCounter
                     rxCounter &+= 1
                     let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
-                    return "Decrypted Frame #\(currentSeq) {00 00 02 01} • \(fields)"
+                    return ("Decrypted Frame #\(currentSeq) {00 00 02 01} • \(fields)", nil)
                 }
                 // Fallback: thử counter=0 cố định (nhiều gói 00 00 02 01 trong Log.txt dùng chung keystream)
                 if rxCounter != 0 {
@@ -512,13 +501,13 @@ final class BLEManager: NSObject, ObservableObject {
                         tag: tag
                     ) {
                         let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
-                        return "Decrypted Frame [counter=0] {00 00 02 01} • \(fields)"
+                        return ("Decrypted Frame [counter=0] {00 00 02 01} • \(fields)", nil)
                     }
                 }
             }
-            return "Encrypted Frame {00 00 02 01} (\(body.count)B) [chưa giải mã được]"
+            return ("Encrypted Frame {00 00 02 01} (\(body.count)B) [chưa giải mã được]", nil)
         }
-        return nil
+        return (nil, nil)
     }
 
     private func extractDeviceVerifyPayload(from body: Data) -> (watchNonce: Data, watchHmac: Data?)? {
@@ -598,12 +587,36 @@ final class BLEManager: NSObject, ObservableObject {
         let hmacInput = variant.watchFirst ? (watchNonce + phoneNonce) : (phoneNonce + watchNonce)
         let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: keyForPhone, data: hmacInput)
 
-        let confirmMsg = variant.payloadBuilder(phoneNonce, phoneHmac)
+        let field1Data: Data
+        switch variant.field1Source {
+        case "watch":
+            field1Data = watchNonce
+        case "ecb_enc_watch":
+            field1Data = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: encKey, block: watchNonce) ?? watchNonce
+        case "ecb_enc_phone":
+            field1Data = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: encKey, block: phoneNonce) ?? phoneNonce
+        default:
+            field1Data = phoneNonce
+        }
+
+        var confirmMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: field1Data)
+        confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: phoneHmac))
         let accountMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: variant.accountField, bytes: confirmMsg)
 
         var wearPacket = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
         wearPacket.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: variant.packetID))
         wearPacket.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 3, bytes: accountMsg))
+
+        if variant.encrypted {
+            appendPacketLog(
+                direction: .info,
+                charUUID: "AUTH",
+                hex: "",
+                note: "[\(idx + 1)/\(Self.authConfirmVariants.count)] \(variant.name) • phoneHmac=\(AuthKeyExtractor.dataToHexString(phoneHmac))"
+            )
+            sendEncryptedWearPacket(wearPacket)
+            return
+        }
 
         guard let writeChar = characteristicsByUUID[Self.xiaomiWriteUUIDString] else {
             appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Không tìm thấy 00000052 để gửi AuthConfirm.")
@@ -844,8 +857,8 @@ final class BLEManager: NSObject, ObservableObject {
             ),
             at: 0
         )
-        if packetLogs.count > 60 {
-            packetLogs.removeLast(packetLogs.count - 60)
+        if packetLogs.count > 150 {
+            packetLogs.removeLast(packetLogs.count - 150)
         }
     }
 
@@ -1142,10 +1155,11 @@ extension BLEManager: CBPeripheralDelegate {
                 self.lastEventMessage = "Đã cập nhật pin từ GATT (0x180F): \(level)%"
             }
 
-            let xiaomiFrameNote = self.inspectIncomingXiaomiFrame(data)
+            let (xiaomiFrameNote, postAction) = self.inspectIncomingXiaomiFrame(data)
             let protoSummary = xiaomiFrameNote ?? ProtobufWireCodec.inspectFields(in: data).joined(separator: " | ")
             let note = protoSummary.isEmpty ? "Nhận \(data.count) bytes" : "RX \(data.count)B • \(protoSummary)"
             self.appendPacketLog(direction: .rx, charUUID: fullUUID, hex: hex, note: note)
+            postAction?()
         }
     }
 }
