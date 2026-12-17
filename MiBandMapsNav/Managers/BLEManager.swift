@@ -463,34 +463,36 @@ final class BLEManager: NSObject, ObservableObject {
         // Confirmed phoneHmac formula: HMAC-SHA256(key: encKey, data: phoneNonce + watchNonce)
         let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: encKey, data: phoneNonce + watchNonce)
 
-        // Probe 4 AuthConfirm Protobuf wire structures sequentially (800ms apart)
-        let structures: [(name: String, packetID: UInt64, accountField: Int, hmacField: Int)] = [
-            ("id=27, #32 (82 02) = {#1=phoneHmac}", 27, 32, 1),
-            ("id=27, #33 (8a 02) = {#1=phoneHmac}", 27, 33, 1),
-            ("id=26, #32 (82 02) = {#1=phoneHmac}", 26, 32, 1),
-            ("id=27, #31 (fa 01) = {#2=phoneHmac}", 27, 31, 2)
+        // Probe AuthConfirm variants: encrypted (00 00 02 01) and plain #30 (f2 01)
+        let variants: [(name: String, packetID: UInt64, accountField: Int, hmacField: Int, encrypted: Bool)] = [
+            ("ENC {00 00 02 01} id=27, #32 = {#1=phoneHmac}", 27, 32, 1, true),
+            ("ENC {00 00 02 01} id=27, #33 = {#1=phoneHmac}", 27, 33, 1, true),
+            ("ENC {00 00 02 01} id=27, #30 = {#1=phoneHmac}", 27, 30, 1, true),
+            ("PLAIN {00 00 02 02} id=27, #30 (f2 01) = {#1=phoneHmac}", 27, 30, 1, false),
+            ("PLAIN {00 00 02 02} id=26, #30 (f2 01) = {#1=phoneHmac}", 26, 30, 1, false)
         ]
 
         authConfirmProbeTask?.cancel()
         didReceiveAuthConfirmReply = false
         authConfirmProbeTask = Task { [weak self] in
-            for structure in structures {
+            for variant in variants {
                 guard !Task.isCancelled, let self else { return }
                 if self.didReceiveAuthConfirmReply {
                     self.appendPacketLog(
                         direction: .info,
                         charUUID: "AUTH",
                         hex: "",
-                        note: "Dừng dò cấu trúc AuthConfirm: đã nhận phản hồi từ Band!"
+                        note: "Dừng dò AuthConfirm: đã nhận phản hồi từ Band!"
                     )
                     return
                 }
                 self.sendAuthConfirm(
                     phoneHmac: phoneHmac,
-                    packetID: structure.packetID,
-                    accountField: structure.accountField,
-                    hmacField: structure.hmacField,
-                    formula: structure.name
+                    packetID: variant.packetID,
+                    accountField: variant.accountField,
+                    hmacField: variant.hmacField,
+                    encrypted: variant.encrypted,
+                    formula: variant.name
                 )
                 try? await Task.sleep(nanoseconds: 800_000_000)
             }
@@ -499,23 +501,20 @@ final class BLEManager: NSObject, ObservableObject {
                 direction: .info,
                 charUUID: "AUTH",
                 hex: "",
-                note: "Đã thử hết 4 cấu trúc AuthConfirm (#32, #33, id=26, #2) nhưng Band chưa phản hồi."
+                note: "Đã thử hết 5 biến thể AuthConfirm (ENC 00 00 02 01 & PLAIN #30) nhưng Band chưa phản hồi."
             )
         }
     }
 
-    /// Sends Step 2 `AuthConfirm` to `00000052` with configurable packet ID and Protobuf field numbers.
+    /// Sends Step 2 `AuthConfirm` to `00000052` (supports both plain `00 00 02 02` and encrypted `00 00 02 01`).
     func sendAuthConfirm(
         phoneHmac: Data,
         packetID: UInt64 = 27,
         accountField: Int = 32,
         hmacField: Int = 1,
+        encrypted: Bool = false,
         formula: String = ""
     ) {
-        guard let writeChar = characteristicsByUUID[Self.xiaomiWriteUUIDString] else {
-            appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Không tìm thấy 00000052 để gửi AuthConfirm.")
-            return
-        }
         let confirmMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: hmacField, bytes: phoneHmac)
         let accountMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: accountField, bytes: confirmMsg)
 
@@ -523,6 +522,21 @@ final class BLEManager: NSObject, ObservableObject {
         wearPacket.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: packetID))
         wearPacket.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 3, bytes: accountMsg))
 
+        if encrypted {
+            appendPacketLog(
+                direction: .info,
+                charUUID: "AUTH",
+                hex: "",
+                note: "Thử gửi AuthConfirm mã hóa [\(formula)]"
+            )
+            sendEncryptedWearPacket(wearPacket)
+            return
+        }
+
+        guard let writeChar = characteristicsByUUID[Self.xiaomiWriteUUIDString] else {
+            appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Không tìm thấy 00000052 để gửi AuthConfirm.")
+            return
+        }
         var frame = Data([0x00, 0x00, 0x02, 0x02])
         frame.append(wearPacket)
 
