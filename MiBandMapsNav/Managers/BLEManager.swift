@@ -359,13 +359,9 @@ final class BLEManager: NSObject, ObservableObject {
         if encFlag == 0x02 {
             let fields = ProtobufWireCodec.inspectFields(in: body).joined(separator: " | ")
             // Detect DeviceVerify response: `08 01 10 1a 1a ... fa 01 ... 0a 10 <watchNonce> 12 20 <watchHmac>`
-            if body.count >= 57,
-               let faRange = body.range(of: Data([0xFA, 0x01])),
-               let nonceMarker = body.range(of: Data([0x0A, 0x10]), options: [], in: faRange.upperBound..<body.endIndex),
-               nonceMarker.upperBound + 16 <= body.endIndex {
-                let watchNonce = Data(body[nonceMarker.upperBound..<(nonceMarker.upperBound + 16)])
-                deriveMiWearSessionKeysIfReady(watchNonce: watchNonce)
-                return "Auth Unencrypted {00 00 02 02} • watchNonce=\(AuthKeyExtractor.dataToHexString(watchNonce)) • \(fields)"
+            if let (watchNonce, watchHmac) = extractDeviceVerifyPayload(from: body) {
+                deriveMiWearSessionKeysIfReady(watchNonce: watchNonce, watchHmac: watchHmac)
+                return "Auth DeviceVerify {00 00 02 02} • watchNonce=\(AuthKeyExtractor.dataToHexString(watchNonce)) • \(fields)"
             }
             return "Auth/Plain {00 00 02 02} • \(fields)"
         } else if encFlag == 0x01 {
@@ -392,7 +388,23 @@ final class BLEManager: NSObject, ObservableObject {
         return nil
     }
 
-    private func deriveMiWearSessionKeysIfReady(watchNonce: Data) {
+    private func extractDeviceVerifyPayload(from body: Data) -> (watchNonce: Data, watchHmac: Data?)? {
+        guard body.count >= 20,
+              let faRange = body.range(of: Data([0xFA, 0x01])),
+              let nonceMarker = body.range(of: Data([0x0A, 0x10]), options: [], in: faRange.upperBound..<body.endIndex),
+              nonceMarker.upperBound + 16 <= body.endIndex else {
+            return nil
+        }
+        let watchNonce = Data(body[nonceMarker.upperBound..<(nonceMarker.upperBound + 16)])
+        var watchHmac: Data?
+        if let hmacMarker = body.range(of: Data([0x12, 0x20]), options: [], in: nonceMarker.upperBound..<body.endIndex),
+           hmacMarker.upperBound + 32 <= body.endIndex {
+            watchHmac = Data(body[hmacMarker.upperBound..<(hmacMarker.upperBound + 32)])
+        }
+        return (watchNonce, watchHmac)
+    }
+
+    private func deriveMiWearSessionKeysIfReady(watchNonce: Data, watchHmac: Data?) {
         guard let phoneNonce = pendingPhoneNonce,
               let authKey = AuthKeyExtractor.hexStringToData(xiaomiAuthKeyHex),
               authKey.count == 16 else {
@@ -404,19 +416,69 @@ final class BLEManager: NSObject, ObservableObject {
 
         let info = Data("miwear-auth".utf8)
         let okm = XiaomiVelaCrypto.hkdfSHA256(ikm: authKey, salt: salt, info: info, outputByteCount: 64)
-        derivedDecryptionKey = Data(okm[0..<16])
-        derivedEncryptionKey = Data(okm[16..<32])
+        let decKey = Data(okm[0..<16])
+        let encKey = Data(okm[16..<32])
+        derivedDecryptionKey = decKey
+        derivedEncryptionKey = encKey
         derivedDecryptionNoncePrefix = Data(okm[32..<36])
         derivedEncryptionNoncePrefix = Data(okm[36..<40])
         txCounter = 0
         rxCounter = 0
 
+        if let watchHmac {
+            let expectedWatchHmac = XiaomiVelaCrypto.hmacSHA256(key: decKey, data: phoneNonce)
+            let matchStatus = (expectedWatchHmac == watchHmac) ? "OK" : "MISMATCH"
+            appendPacketLog(
+                direction: .info,
+                charUUID: "HMAC",
+                hex: AuthKeyExtractor.dataToHexString(watchHmac, spaced: true),
+                note: "watchHmac check: \(matchStatus) (expected=\(AuthKeyExtractor.dataToHexString(expectedWatchHmac)))"
+            )
+        }
+
         appendPacketLog(
             direction: .info,
             charUUID: "HKDF",
             hex: AuthKeyExtractor.dataToHexString(okm.prefix(40), spaced: true),
-            note: "Derived miwear-auth keys OK! encKey=\(AuthKeyExtractor.dataToHexString(okm[16..<32])) decKey=\(AuthKeyExtractor.dataToHexString(okm[0..<16]))"
+            note: "Derived miwear-auth keys OK! encKey=\(AuthKeyExtractor.dataToHexString(encKey)) decKey=\(AuthKeyExtractor.dataToHexString(decKey))"
         )
+
+        sendAuthConfirm(encKey: encKey, watchNonce: watchNonce)
+    }
+
+    /// Sends Step 2 `AuthConfirm {type=1, id=27}` to `00000052` so the band transitions to encrypted mode.
+    func sendAuthConfirm(encKey: Data, watchNonce: Data) {
+        guard let writeChar = characteristicsByUUID[Self.xiaomiWriteUUIDString] else {
+            appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Không tìm thấy 00000052 để gửi AuthConfirm.")
+            return
+        }
+        let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: encKey, data: watchNonce)
+        // WearPacket: #1(type)=1 (Account), #2(id)=27 (AuthConfirm), #3(payload)={ #31(authConfirm)={ #1(phoneHmac)=32B } }
+        let confirmMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: phoneHmac)
+        let accountMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: 31, bytes: confirmMsg)
+
+        var wearPacket = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
+        wearPacket.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: 27))
+        wearPacket.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 3, bytes: accountMsg))
+
+        var frame = Data([0x00, 0x00, 0x02, 0x02])
+        frame.append(wearPacket)
+
+        let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.write) ? .withResponse : .withoutResponse
+        activePeripheral?.writeValue(frame, for: writeChar, type: writeType)
+        appendPacketLog(
+            direction: .tx,
+            charUUID: Self.xiaomiWriteUUIDString,
+            hex: AuthKeyExtractor.dataToHexString(frame, spaced: true),
+            note: "Gửi AuthConfirm {1, 27} (\(frame.count)B) • phoneHmac=\(AuthKeyExtractor.dataToHexString(phoneHmac))"
+        )
+    }
+
+    /// Sends a minimal encrypted ping (`{type=1, id=1}`) over AES-128-CCM (`00 00 02 01`).
+    func sendEncryptedPing() {
+        var wearPacket = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
+        wearPacket.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: 1))
+        sendEncryptedWearPacket(wearPacket)
     }
 
     func clearPacketLogs() {
