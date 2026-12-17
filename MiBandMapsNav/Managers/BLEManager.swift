@@ -263,7 +263,8 @@ final class BLEManager: NSObject, ObservableObject {
 
     private struct AuthConfirmVariant {
         let name: String
-        let field1Source: String // "phone" | "watch" | "ecb_enc_watch" | "ecb_enc_phone"
+        let layout: String        // "normal" (#1=nonce,#2=hmac) | "hmac_only_f1" | "hmac_only_f2" | "swapped" (#1=hmac,#2=nonce)
+        let field1Source: String  // "phone" | "watch" | "ecb_enc_watch" | "ecb_enc_phone" | "xor"
         let hmacKeySource: String // "enc" | "dec" | "auth"
         let watchFirst: Bool
         let encrypted: Bool
@@ -271,22 +272,40 @@ final class BLEManager: NSObject, ObservableObject {
         let accountField: Int
     }
 
-    // 3 biến thể trọng tâm để phân biệt dứt điểm AuthConfirm ENC pass thật vs bị drop:
-    // 1) Tổ hợp chuẩn bị sót ở PLAIN (phoneNonce + HMAC(enc, phone+watch))
-    // 2) ENC 00000201 phone+watch + auto-Ping #1 sau 1.5s
-    // 3) ENC 00000201 watch+phone + auto-Ping #1 sau 1.5s
+    // Nhóm 1 (ưu tiên) + 2 biến thể ECB chéo còn sót (toàn bộ gửi PLAIN 00 00 02 02):
     private static let authConfirmVariants: [AuthConfirmVariant] = [
+        // 1-2: Chỉ 1 field HMAC ở #1 (bỏ hoàn toàn 16B nonce)
         AuthConfirmVariant(
-            name: "PLAIN #32 {#1=phoneNonce, #2=HMAC(enc, phone+watch)}",
-            field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, phone+watch)}",
+            layout: "hmac_only_f1", field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
         AuthConfirmVariant(
-            name: "ENC 00000201 #32 {#1=phoneNonce, #2=HMAC(enc, phone+watch)}",
-            field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: true, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=HMAC(enc, watch+phone)}",
+            layout: "hmac_only_f1", field1Source: "phone", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
+        ),
+        // 3: Chỉ 1 field HMAC ở #2
+        AuthConfirmVariant(
+            name: "PLAIN #32 {#2=HMAC(enc, phone+watch)}",
+            layout: "hmac_only_f2", field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+        ),
+        // 4: Đảo thứ tự #1=HMAC, #2=phoneNonce
+        AuthConfirmVariant(
+            name: "PLAIN #32 {#1=HMAC(enc, phone+watch), #2=phoneNonce}",
+            layout: "swapped", field1Source: "phone", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
+        ),
+        // 5: Đảo thứ tự #1=HMAC(enc, watch+phone), #2=watchNonce
+        AuthConfirmVariant(
+            name: "PLAIN #32 {#1=HMAC(enc, watch+phone), #2=watchNonce}",
+            layout: "swapped", field1Source: "watch", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
+        ),
+        // 6-7: 2 biến thể ECB(enc) chéo còn sót
+        AuthConfirmVariant(
+            name: "PLAIN #32 {#1=ECB(enc,watch), #2=HMAC(enc, phone+watch)}",
+            layout: "normal", field1Source: "ecb_enc_watch", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
         ),
         AuthConfirmVariant(
-            name: "ENC 00000201 #32 {#1=phoneNonce, #2=HMAC(enc, watch+phone)}",
-            field1Source: "phone", hmacKeySource: "enc", watchFirst: true, encrypted: true, packetID: 27, accountField: 32
+            name: "PLAIN #32 {#1=ECB(enc,phone), #2=HMAC(enc, watch+phone)}",
+            layout: "normal", field1Source: "ecb_enc_phone", hmacKeySource: "enc", watchFirst: true, encrypted: false, packetID: 27, accountField: 32
         )
     ]
 
@@ -533,20 +552,33 @@ final class BLEManager: NSObject, ObservableObject {
         let hmacInput = variant.watchFirst ? (watchNonce + phoneNonce) : (phoneNonce + watchNonce)
         let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: keyForPhone, data: hmacInput)
 
-        let field1Data: Data
+        let nonceData: Data
         switch variant.field1Source {
         case "watch":
-            field1Data = watchNonce
+            nonceData = watchNonce
         case "ecb_enc_watch":
-            field1Data = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: encKey, block: watchNonce) ?? watchNonce
+            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: encKey, block: watchNonce) ?? watchNonce
         case "ecb_enc_phone":
-            field1Data = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: encKey, block: phoneNonce) ?? phoneNonce
+            nonceData = XiaomiVelaCrypto.aes128ECBEncryptBlock(key: encKey, block: phoneNonce) ?? phoneNonce
+        case "xor":
+            nonceData = Data(zip(phoneNonce, watchNonce).map(^))
         default:
-            field1Data = phoneNonce
+            nonceData = phoneNonce
         }
 
-        var confirmMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: field1Data)
-        confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: phoneHmac))
+        var confirmMsg = Data()
+        switch variant.layout {
+        case "hmac_only_f1":
+            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: phoneHmac))
+        case "hmac_only_f2":
+            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: phoneHmac))
+        case "swapped":
+            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: phoneHmac))
+            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: nonceData))
+        default:
+            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: nonceData))
+            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: phoneHmac))
+        }
         let accountMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: variant.accountField, bytes: confirmMsg)
 
         var wearPacket = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
