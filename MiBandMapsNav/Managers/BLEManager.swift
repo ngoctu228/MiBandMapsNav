@@ -432,37 +432,29 @@ final class BLEManager: NSObject, ObservableObject {
             note: "Derived miwear-auth keys OK! encKey=\(AuthKeyExtractor.dataToHexString(encKey)) decKey=\(AuthKeyExtractor.dataToHexString(decKey))"
         )
 
+        // Confirmed on Xiaomi Smart Band 8 Pro E254:
+        // watchHmac = HMAC-SHA256(key: decKey, data: watchNonce + phoneNonce)
+        // phoneHmac = HMAC-SHA256(key: encKey, data: phoneNonce + watchNonce)
         if let watchHmac {
-            let candidates: [(name: String, key: Data, data: Data, confirmKey: Data, confirmData: Data)] = [
-                ("hmac(decKey, phoneNonce)", decKey, phoneNonce, encKey, watchNonce),
-                ("hmac(encKey, phoneNonce)", encKey, phoneNonce, decKey, watchNonce),
-                ("hmac(decKey, watchNonce+phoneNonce)", decKey, watchNonce + phoneNonce, encKey, phoneNonce + watchNonce),
-                ("hmac(decKey, phoneNonce+watchNonce)", decKey, phoneNonce + watchNonce, encKey, watchNonce + phoneNonce),
-                ("hmac(authKey, phoneNonce)", authKey, phoneNonce, authKey, watchNonce),
-                ("hmac(authKey, watchNonce+phoneNonce)", authKey, watchNonce + phoneNonce, authKey, phoneNonce + watchNonce),
-                ("hmac(authKey, phoneNonce+watchNonce)", authKey, phoneNonce + watchNonce, authKey, watchNonce + phoneNonce)
-            ]
+            let expectedWatchHmac = XiaomiVelaCrypto.hmacSHA256(key: decKey, data: watchNonce + phoneNonce)
+            let isMatch = (expectedWatchHmac == watchHmac)
+            appendPacketLog(
+                direction: .info,
+                charUUID: "HMAC",
+                hex: AuthKeyExtractor.dataToHexString(watchHmac, spaced: true),
+                note: "watchHmac check (decKey, watchNonce+phoneNonce): \(isMatch ? "OK" : "MISMATCH")"
+            )
+            guard isMatch else { return }
+        }
 
-            if let matched = candidates.first(where: { XiaomiVelaCrypto.hmacSHA256(key: $0.key, data: $0.data) == watchHmac }) {
-                appendPacketLog(
-                    direction: .info,
-                    charUUID: "HMAC",
-                    hex: AuthKeyExtractor.dataToHexString(watchHmac, spaced: true),
-                    note: "MATCH formula=\(matched.name)!"
-                )
-                let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: matched.confirmKey, data: matched.confirmData)
-                sendAuthConfirm(phoneHmac: phoneHmac, formula: matched.name)
-            } else {
-                appendPacketLog(
-                    direction: .info,
-                    charUUID: "HMAC",
-                    hex: AuthKeyExtractor.dataToHexString(watchHmac, spaced: true),
-                    note: "MISMATCH tất cả 7 công thức HMAC. Hãy kiểm tra lại Auth Key (32 ký tự hex)."
-                )
-            }
-        } else {
-            let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: encKey, data: watchNonce)
-            sendAuthConfirm(phoneHmac: phoneHmac, formula: "default hmac(encKey, watchNonce)")
+        let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: encKey, data: phoneNonce + watchNonce)
+        sendAuthConfirm(phoneHmac: phoneHmac, formula: "hmac(encKey, phoneNonce+watchNonce)")
+
+        // Automatically send a minimal encrypted ping (00 00 02 01) 500ms after AuthConfirm
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.sendEncryptedPing()
         }
     }
 
