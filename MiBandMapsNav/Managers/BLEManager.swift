@@ -47,6 +47,7 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var packetLogs: [BLEPacketLogEntry] = []
     @Published private(set) var lastEventMessage: String = "Chưa quét thiết bị BLE."
     @Published private(set) var isMiWearAuthenticated: Bool = false
+    let rpkManager = XiaomiRpkManager()
 
     @Published var autoReconnectEnabled: Bool {
         didSet {
@@ -116,6 +117,7 @@ final class BLEManager: NSObject, ObservableObject {
                 CBCentralManagerOptionRestoreIdentifierKey: "com.mibandmaps.nav.ble.central"
             ]
         )
+        self.rpkManager.attach(bleManager: self)
     }
 
     func startScan() {
@@ -171,6 +173,7 @@ final class BLEManager: NSObject, ObservableObject {
         txCounter = 0
         rxCounter = 0
         isMiWearAuthenticated = false
+        rpkManager.onDisconnect()
         connectionStatus = .disconnected
         lastEventMessage = "Đã ngắt kết nối GATT. Lưu ý: ANCS của iOS vẫn hoạt động nếu Mi Band còn kết nối với Mi Fitness."
     }
@@ -401,7 +404,9 @@ final class BLEManager: NSObject, ObservableObject {
                     tag: tag
                 ) {
                     let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
-                    return ("Decrypted Frame {00 00 02 01} • \(fields)", nil)
+                    return ("Decrypted Frame {00 00 02 01} • \(fields)", { [weak self] in
+                        self?.forwardDecryptedPacketToRpkManager(plaintext)
+                    })
                 }
                 // Fallback to incrementing rxCounter if firmware uses sequential nonces
                 let seqNonce = makeCCMNonce(prefix: noncePrefix, counter: rxCounter)
@@ -414,12 +419,100 @@ final class BLEManager: NSObject, ObservableObject {
                     let currentSeq = rxCounter
                     rxCounter &+= 1
                     let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
-                    return ("Decrypted Frame #\(currentSeq) {00 00 02 01} • \(fields)", nil)
+                    return ("Decrypted Frame #\(currentSeq) {00 00 02 01} • \(fields)", { [weak self] in
+                        self?.forwardDecryptedPacketToRpkManager(plaintext)
+                    })
                 }
             }
             return ("Encrypted Frame {00 00 02 01} (\(body.count)B) [chưa giải mã được]", nil)
         }
         return (nil, nil)
+    }
+
+    private func forwardDecryptedPacketToRpkManager(_ plaintext: Data) {
+        let top = parseMinimalProtobuf(plaintext)
+        guard let type = top.varints[1], let subtype = top.varints[2] else {
+            return
+        }
+        guard type == XiaomiRpkManager.rpkCommandType else {
+            return
+        }
+
+        // Extract optional RpkInfoList id/sha from field #3 or #20 if present
+        var rpkId: String?
+        var rpkSha: Data?
+        let containerData = top.bytes[XiaomiRpkManager.ProtoFields.wearPacketRpkPayload]
+            ?? top.bytes[XiaomiRpkManager.ProtoFields.wearPacketGenericPayload]
+        if let containerData {
+            let rpkMsg = parseMinimalProtobuf(containerData)
+            let infoData = rpkMsg.bytes[XiaomiRpkManager.ProtoFields.rpkDelField] ?? containerData
+            let infoMsg = parseMinimalProtobuf(infoData)
+            if let idBytes = infoMsg.bytes[XiaomiRpkManager.ProtoFields.rpkInfoId],
+               let decodedId = String(data: idBytes, encoding: .utf8) {
+                rpkId = decodedId
+            }
+            if let shaBytes = infoMsg.bytes[XiaomiRpkManager.ProtoFields.rpkInfoSha] {
+                rpkSha = shaBytes
+            }
+        }
+
+        appendPacketLog(
+            direction: .info,
+            charUUID: "RPK",
+            hex: AuthKeyExtractor.dataToHexString(plaintext, spaced: true),
+            note: "RX RPK (\(type)/\(subtype)) id=\(rpkId ?? "-") sha=\(rpkSha.map { "\($0.count)B" } ?? "-")"
+        )
+        rpkManager.handleDecryptedWearPacket(type: type, subtype: subtype, rpkId: rpkId, rpkSha: rpkSha)
+    }
+
+    private func parseMinimalProtobuf(_ data: Data) -> (varints: [Int: UInt64], bytes: [Int: Data]) {
+        var varints: [Int: UInt64] = [:]
+        var bytes: [Int: Data] = [:]
+        let raw = [UInt8](data)
+        var i = 0
+
+        func readVarint() -> UInt64? {
+            var result: UInt64 = 0
+            var shift: UInt64 = 0
+            while i < raw.count && shift <= 63 {
+                let b = raw[i]
+                i += 1
+                result |= UInt64(b & 0x7F) << shift
+                if (b & 0x80) == 0 {
+                    return result
+                }
+                shift += 7
+            }
+            return nil
+        }
+
+        while i < raw.count {
+            guard let tag = readVarint() else { break }
+            let fieldNumber = Int(tag >> 3)
+            let wireType = Int(tag & 0x07)
+            if fieldNumber == 0 { break }
+
+            switch wireType {
+            case 0: // varint
+                guard let value = readVarint() else { return (varints, bytes) }
+                varints[fieldNumber] = value
+            case 1: // 64-bit
+                guard i + 8 <= raw.count else { return (varints, bytes) }
+                i += 8
+            case 2: // length-delimited
+                guard let len = readVarint() else { return (varints, bytes) }
+                let count = Int(len)
+                guard count >= 0, i + count <= raw.count else { return (varints, bytes) }
+                bytes[fieldNumber] = Data(raw[i..<(i + count)])
+                i += count
+            case 5: // 32-bit
+                guard i + 4 <= raw.count else { return (varints, bytes) }
+                i += 4
+            default:
+                return (varints, bytes)
+            }
+        }
+        return (varints, bytes)
     }
 
     private func extractDeviceVerifyPayload(from body: Data) -> (watchNonce: Data, watchHmac: Data?)? {
@@ -580,6 +673,26 @@ final class BLEManager: NSObject, ObservableObject {
         var wearPacket = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
         wearPacket.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: 1))
         sendEncryptedWearPacket(wearPacket)
+    }
+
+    /// Sends RPK list request (`type = 20, subtype = 1`) via `XiaomiRpkManager`.
+    func testRequestRpkList() {
+        guard isMiWearAuthenticated else {
+            appendPacketLog(
+                direction: .info,
+                charUUID: "RPK",
+                hex: "",
+                note: "Chưa xác thực MiWear. Hãy bấm AppVerify trước khi test RPK."
+            )
+            return
+        }
+        appendPacketLog(
+            direction: .info,
+            charUUID: "RPK",
+            hex: "",
+            note: "Gửi Test RPK (20/1) yêu cầu danh sách app .rpk..."
+        )
+        rpkManager.requestInstalledAppList()
     }
 
     func clearPacketLogs() {
@@ -905,6 +1018,7 @@ extension BLEManager: CBCentralManagerDelegate {
             self.txCounter = 0
             self.rxCounter = 0
             self.isMiWearAuthenticated = false
+            self.rpkManager.onDisconnect()
             self.appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Mất kết nối \(name): \(error?.localizedDescription ?? "clean")")
 
             if self.autoReconnectEnabled && self.bluetoothState == .poweredOn {
