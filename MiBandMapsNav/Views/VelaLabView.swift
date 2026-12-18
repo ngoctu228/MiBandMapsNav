@@ -202,18 +202,36 @@ struct VelaLabView: View {
 
             // RPK Test Control (Enabled after MiWear authentication succeeds)
             VStack(alignment: .leading, spacing: 4) {
-                Button {
-                    dismissKeyboard()
-                    bleManager.testRequestRpkList()
-                } label: {
-                    Label("Test RPK (20/1)", systemImage: "shippingbox.fill")
+                HStack(spacing: 8) {
+                    Button {
+                        dismissKeyboard()
+                        bleManager.testRequestRpkList()
+                    } label: {
+                        Label("Test RPK (20/1)", systemImage: "shippingbox.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .controlSize(.regular)
+                    .disabled(!bleManager.isMiWearAuthenticated)
+
+                    Button {
+                        dismissKeyboard()
+                        bleManager.probeSystemCommands()
+                    } label: {
+                        Label(
+                            bleManager.isProbingSystemCommands ? "Đang dò..." : "Dò System (2/0..5)",
+                            systemImage: "waveform.path.ecg"
+                        )
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.teal)
+                    .controlSize(.regular)
+                    .disabled(!bleManager.isMiWearAuthenticated || bleManager.isProbingSystemCommands)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.indigo)
-                .controlSize(.regular)
-                .disabled(!bleManager.isMiWearAuthenticated)
 
                 Text(bleManager.isMiWearAuthenticated
                      ? bleManager.rpkManager.lastStatus
