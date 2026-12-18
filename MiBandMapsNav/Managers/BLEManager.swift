@@ -48,6 +48,7 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var packetLogs: [BLEPacketLogEntry] = []
     @Published private(set) var lastEventMessage: String = "Chưa quét thiết bị BLE."
     @Published private(set) var isMiWearAuthenticated: Bool = false
+    @Published private(set) var isProbingSystemCommands: Bool = false
     let rpkManager = XiaomiRpkManager()
     @Published private(set) var selectedRpkFileName: String?
     @Published private(set) var selectedRpkFileSize: Int = 0
@@ -699,6 +700,53 @@ final class BLEManager: NSObject, ObservableObject {
             note: "Gửi Test RPK (20/1) yêu cầu danh sách app .rpk..."
         )
         rpkManager.requestInstalledAppList()
+    }
+
+    /// Sequentially sends encrypted System commands (`type = 2, id = 0..5`) to verify which ones Band 8 Pro replies to.
+    func probeSystemCommands() {
+        guard isMiWearAuthenticated else {
+            appendPacketLog(
+                direction: .info,
+                charUUID: "SYS",
+                hex: "",
+                note: "Chưa xác thực MiWear. Hãy bấm Test Auth Probe trước khi dò System (2/0..5)."
+            )
+            return
+        }
+        guard !isProbingSystemCommands else { return }
+
+        isProbingSystemCommands = true
+        appendPacketLog(
+            direction: .info,
+            charUUID: "SYS",
+            hex: "",
+            note: "Bắt đầu dò lệnh System (type=2, id=0..5)..."
+        )
+
+        Task { [weak self] in
+            defer {
+                self?.isProbingSystemCommands = false
+            }
+            for cmdID in UInt64(0)...UInt64(5) {
+                guard let self, self.isMiWearAuthenticated, !Task.isCancelled else { return }
+                var wearPacket = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 2)
+                wearPacket.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: cmdID))
+                self.appendPacketLog(
+                    direction: .info,
+                    charUUID: "SYS",
+                    hex: "",
+                    note: "Gửi System (2/\(cmdID))..."
+                )
+                self.sendEncryptedWearPacket(wearPacket)
+                try? await Task.sleep(nanoseconds: 450_000_000)
+            }
+            self?.appendPacketLog(
+                direction: .info,
+                charUUID: "SYS",
+                hex: "",
+                note: "Đã gửi xong System (2/0..5). Kiểm tra phản hồi RX 00 00 02 01 từ Band 8 Pro."
+            )
+        }
     }
 
     /// Reads an `.rpk` package from disk (Files app), computes SHA-256, and caches it for future chunked transfer.
