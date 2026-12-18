@@ -1,6 +1,7 @@
 import Foundation
 import CoreBluetooth
 import Combine
+import CryptoKit
 
 @MainActor
 final class BLEManager: NSObject, ObservableObject {
@@ -48,6 +49,10 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var lastEventMessage: String = "Chưa quét thiết bị BLE."
     @Published private(set) var isMiWearAuthenticated: Bool = false
     let rpkManager = XiaomiRpkManager()
+    @Published private(set) var selectedRpkFileName: String?
+    @Published private(set) var selectedRpkFileSize: Int = 0
+    @Published private(set) var selectedRpkSha256Hex: String?
+    @Published private(set) var selectedRpkData: Data?
 
     @Published var autoReconnectEnabled: Bool {
         didSet {
@@ -280,8 +285,9 @@ final class BLEManager: NSObject, ObservableObject {
             return
         }
 
-        // Confirmed on Xiaomi Smart Band 8 Pro E254: 00 00 02 01 uses fixed counter = 0
-        let currentSeq: UInt32 = 0
+        // Increment txCounter sequentially to avoid replay protection dropping subsequent 00 00 02 01 packets
+        let currentSeq = txCounter
+        txCounter &+= 1
         let nonce = makeCCMNonce(prefix: noncePrefix, counter: currentSeq)
         guard let (ciphertext, tag) = XiaomiVelaCrypto.aes128CCMEncrypt(
             key: encKey,
@@ -695,6 +701,39 @@ final class BLEManager: NSObject, ObservableObject {
         rpkManager.requestInstalledAppList()
     }
 
+    /// Reads an `.rpk` package from disk (Files app), computes SHA-256, and caches it for future chunked transfer.
+    func importRpkFile(from url: URL) throws {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        let data = try Data(contentsOf: url)
+        let digest = SHA256.hash(data: data)
+        let shaHex = digest.map { String(format: "%02x", $0) }.joined()
+
+        selectedRpkData = data
+        selectedRpkFileName = url.lastPathComponent
+        selectedRpkFileSize = data.count
+        selectedRpkSha256Hex = shaHex
+
+        appendPacketLog(
+            direction: .info,
+            charUUID: "RPK",
+            hex: "",
+            note: "Đã chọn file .rpk: \(url.lastPathComponent) (\(data.count)B) • SHA-256: \(shaHex.prefix(16))..."
+        )
+    }
+
+    func clearSelectedRpkFile() {
+        selectedRpkData = nil
+        selectedRpkFileName = nil
+        selectedRpkFileSize = 0
+        selectedRpkSha256Hex = nil
+        appendPacketLog(direction: .info, charUUID: "RPK", hex: "", note: "Đã bỏ chọn file .rpk.")
+    }
+
     func clearPacketLogs() {
         packetLogs.removeAll()
     }
@@ -1100,13 +1139,14 @@ extension BLEManager: CBPeripheralDelegate {
                     if char.properties.contains(.notify) {
                         peripheral.setNotifyValue(true, for: char)
                     }
-                } else if fullUUID == Self.xiaomiNotifyUUIDString && char.properties.contains(.notify) {
+                } else if (service.uuid == self.xiaomiVendorServiceUUID || fullUUID == Self.xiaomiNotifyUUIDString)
+                            && (char.properties.contains(.notify) || char.properties.contains(.indicate)) {
                     peripheral.setNotifyValue(true, for: char)
                     self.appendPacketLog(
                         direction: .info,
                         charUUID: fullUUID,
                         hex: "",
-                        note: "Tự động bật Notify cho Xiaomi endpoint 00000051"
+                        note: "Tự động bật Notify cho FE95 endpoint \(char.uuid.uuidString)"
                     )
                 }
             }
