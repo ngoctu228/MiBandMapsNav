@@ -46,6 +46,7 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var discoveredGATTServices: [GATTServiceInfo] = []
     @Published private(set) var packetLogs: [BLEPacketLogEntry] = []
     @Published private(set) var lastEventMessage: String = "Chưa quét thiết bị BLE."
+    @Published private(set) var isMiWearAuthenticated: Bool = false
 
     @Published var autoReconnectEnabled: Bool {
         didSet {
@@ -169,6 +170,7 @@ final class BLEManager: NSObject, ObservableObject {
         rssi = nil
         txCounter = 0
         rxCounter = 0
+        isMiWearAuthenticated = false
         connectionStatus = .disconnected
         lastEventMessage = "Đã ngắt kết nối GATT. Lưu ý: ANCS của iOS vẫn hoạt động nếu Mi Band còn kết nối với Mi Fitness."
     }
@@ -257,54 +259,6 @@ final class BLEManager: NSObject, ObservableObject {
     private var derivedDecryptionNoncePrefix: Data?
     private var txCounter: UInt32 = 0
     private var rxCounter: UInt32 = 0
-    private var authConfirmProbeTask: Task<Void, Never>?
-    private var didReceiveAuthConfirmReply = false
-    private var authConfirmVariantIndex = 0
-
-    private struct AuthConfirmVariant {
-        let name: String
-        let layout: String        // "normal" (#1=nonce,#2=hmac) | "hmac_only_f1" | "hmac_only_f2" | "swapped" (#1=hmac,#2=nonce)
-        let field1Source: String  // "phone" | "watch" | "ecb_enc_watch" | "ecb_enc_phone" | "xor"
-        let hmacKeySource: String // "enc" | "dec" | "auth"
-        let watchFirst: Bool
-        let encrypted: Bool
-        let packetID: UInt64
-        let accountField: Int
-    }
-
-    // 6 biến thể khóa cứng #1 = HMAC(enc, phone+watch) và mã hóa AES-128-CCM cho field #2 (encryptedDeviceInfo, PLAIN 00 00 02 02):
-    private static let authConfirmVariants: [AuthConfirmVariant] = [
-        // 1: deviceInfo tối giản (rỗng) mã hóa AES-128-CCM bằng encKey + encNoncePrefix (counter=0)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=enc, cnt=0, empty)}",
-            layout: "swapped", field1Source: "ccm_enc_empty", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 2: deviceInfo {#1=1 (Android/iOS flag)} mã hóa AES-128-CCM bằng encKey + encNoncePrefix
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=enc, cnt=0, {#1=1})}",
-            layout: "swapped", field1Source: "ccm_enc_type1", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 3: deviceInfo {#1=2 (iOS)} mã hóa AES-128-CCM bằng encKey + encNoncePrefix
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=enc, cnt=0, {#1=2})}",
-            layout: "swapped", field1Source: "ccm_enc_type2", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 4: deviceInfo {#1=0, #2=224.0} (phiên bản/OS tối giản) mã hóa AES-128-CCM bằng encKey + encNoncePrefix
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=enc, cnt=0, {#1=0,#2=224.0})}",
-            layout: "swapped", field1Source: "ccm_enc_os", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 5: deviceInfo {#1=2} mã hóa AES-128-CCM bằng encKey + decNoncePrefix (phòng khi ngược prefix)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=dec, cnt=0, {#1=2})}",
-            layout: "swapped", field1Source: "ccm_enc_dec_prefix", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        ),
-        // 6: deviceInfo {#1=2} mã hóa AES-128-CCM bằng encKey + encNoncePrefix (tag=4, counter=1)
-        AuthConfirmVariant(
-            name: "PLAIN #32 {#1=HMAC(enc, p+w), #2=CCM(enc, prefix=enc, cnt=1, {#1=2})}",
-            layout: "swapped", field1Source: "ccm_enc_cnt1", hmacKeySource: "enc", watchFirst: false, encrypted: false, packetID: 27, accountField: 32
-        )
-    ]
 
     private func makeCCMNonce(prefix: Data, counter: UInt32) -> Data {
         var nonce = Data()
@@ -323,7 +277,9 @@ final class BLEManager: NSObject, ObservableObject {
             return
         }
 
-        let nonce = makeCCMNonce(prefix: noncePrefix, counter: txCounter)
+        // Confirmed on Xiaomi Smart Band 8 Pro E254: 00 00 02 01 uses fixed counter = 0
+        let currentSeq: UInt32 = 0
+        let nonce = makeCCMNonce(prefix: noncePrefix, counter: currentSeq)
         guard let (ciphertext, tag) = XiaomiVelaCrypto.aes128CCMEncrypt(
             key: encKey,
             nonce: nonce,
@@ -338,9 +294,6 @@ final class BLEManager: NSObject, ObservableObject {
         var frame = Data([0x00, 0x00, 0x02, 0x01])
         frame.append(ciphertext)
         frame.append(tag)
-
-        let currentSeq = txCounter
-        txCounter &+= 1
         let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.write) ? .withResponse : .withoutResponse
         activePeripheral?.writeValue(frame, for: writeChar, type: writeType)
         appendPacketLog(
@@ -360,8 +313,7 @@ final class BLEManager: NSObject, ObservableObject {
             return
         }
 
-        authConfirmProbeTask?.cancel()
-        didReceiveAuthConfirmReply = false
+        isMiWearAuthenticated = false
 
         let phoneNonce = XiaomiVelaCrypto.randomBytes(count: 16)
         self.pendingPhoneNonce = phoneNonce
@@ -423,8 +375,7 @@ final class BLEManager: NSObject, ObservableObject {
             }
             // 2. Real AuthConfirm response: WearPacket #1=1, #2=27 with non-error payload (e.g. #33 / 8a 02)
             if body.count >= 4 && body[0] == 0x08 && body[1] == 0x01 && body[2] == 0x10 && body[3] == 0x1B {
-                didReceiveAuthConfirmReply = true
-                authConfirmProbeTask?.cancel()
+                isMiWearAuthenticated = true
                 let note = "AuthConfirm REPLY OK {00 00 02 02} • \(fields)"
                 return (note, { [weak self] in
                     Task { [weak self] in
@@ -441,10 +392,22 @@ final class BLEManager: NSObject, ObservableObject {
                body.count > 4 {
                 let ciphertext = Data(body.dropLast(4))
                 let tag = Data(body.suffix(4))
-                let nonce = makeCCMNonce(prefix: noncePrefix, counter: rxCounter)
+                // Try counter=0 first (confirmed on Xiaomi Smart Band 8 Pro E254)
+                let fixedNonce = makeCCMNonce(prefix: noncePrefix, counter: 0)
                 if let plaintext = XiaomiVelaCrypto.aes128CCMDecrypt(
                     key: decKey,
-                    nonce: nonce,
+                    nonce: fixedNonce,
+                    ciphertext: ciphertext,
+                    tag: tag
+                ) {
+                    let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
+                    return ("Decrypted Frame {00 00 02 01} • \(fields)", nil)
+                }
+                // Fallback to incrementing rxCounter if firmware uses sequential nonces
+                let seqNonce = makeCCMNonce(prefix: noncePrefix, counter: rxCounter)
+                if let plaintext = XiaomiVelaCrypto.aes128CCMDecrypt(
+                    key: decKey,
+                    nonce: seqNonce,
                     ciphertext: ciphertext,
                     tag: tag
                 ) {
@@ -452,19 +415,6 @@ final class BLEManager: NSObject, ObservableObject {
                     rxCounter &+= 1
                     let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
                     return ("Decrypted Frame #\(currentSeq) {00 00 02 01} • \(fields)", nil)
-                }
-                // Fallback: thử counter=0 cố định (nhiều gói 00 00 02 01 trong Log.txt dùng chung keystream)
-                if rxCounter != 0 {
-                    let fixedNonce = makeCCMNonce(prefix: noncePrefix, counter: 0)
-                    if let plaintext = XiaomiVelaCrypto.aes128CCMDecrypt(
-                        key: decKey,
-                        nonce: fixedNonce,
-                        ciphertext: ciphertext,
-                        tag: tag
-                    ) {
-                        let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
-                        return ("Decrypted Frame [counter=0] {00 00 02 01} • \(fields)", nil)
-                    }
                 }
             }
             return ("Encrypted Frame {00 00 02 01} (\(body.count)B) [chưa giải mã được]", nil)
@@ -531,101 +481,37 @@ final class BLEManager: NSObject, ObservableObject {
             guard isMatch else { return }
         }
 
-        // Send exactly 1 PLAIN {00 00 02 02} AuthConfirm variant per fresh AppVerify nonce
-        // so the Band never drops later probes due to an earlier mismatch in the same session.
-        authConfirmProbeTask?.cancel()
-        didReceiveAuthConfirmReply = false
-
-        let idx = authConfirmVariantIndex % Self.authConfirmVariants.count
-        let variant = Self.authConfirmVariants[idx]
-        authConfirmVariantIndex += 1
-
-        let keyForPhone: Data
-        switch variant.hmacKeySource {
-        case "dec": keyForPhone = decKey
-        case "auth": keyForPhone = authKey
-        default: keyForPhone = encKey
-        }
-        let hmacInput = variant.watchFirst ? (watchNonce + phoneNonce) : (phoneNonce + watchNonce)
-        let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: keyForPhone, data: hmacInput)
-
+        // Confirmed AuthConfirm formula on Xiaomi Smart Band 8 Pro E254:
+        // Header: 00 00 02 02 (PLAIN)
+        // WearPacket: #1=1 (Account), #2=27 (AuthConfirm), #3={ #32={ #1=phoneHmac, #2=encryptedDeviceInfo } }
+        // #1 (32B): HMAC-SHA256(key: encKey, data: phoneNonce + watchNonce)
+        // #2 (6B):  AES-128-CCM(key: encKey, nonce: encNoncePrefix + 0x00*8, plaintext: {#1=2}, tagLength: 4)
+        let phoneHmac = XiaomiVelaCrypto.hmacSHA256(key: encKey, data: phoneNonce + watchNonce)
         let encPrefix = Data(okm[36..<40])
-        let decPrefix = Data(okm[32..<36])
+        let deviceInfoPlain = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 2) // iOS
+        let ccmNonce = makeCCMNonce(prefix: encPrefix, counter: 0)
 
-        func encryptDeviceInfoCCM(key: Data, prefix: Data, counter: UInt32, plaintext: Data) -> Data {
-            let nonce = makeCCMNonce(prefix: prefix, counter: counter)
-            guard let (ct, tag) = XiaomiVelaCrypto.aes128CCMEncrypt(
-                key: key,
-                nonce: nonce,
-                plaintext: plaintext,
-                tagLength: 4
-            ) else {
-                return Data()
-            }
-            var out = Data()
-            out.append(ct)
-            out.append(tag)
-            return out
-        }
-
-        let devInfoType1 = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
-        let devInfoType2 = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 2)
-        var devInfoOS = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 0)
-        devInfoOS.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: Data("224.0".utf8)))
-
-        let nonceData: Data
-        switch variant.field1Source {
-        case "ccm_enc_empty":
-            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: encPrefix, counter: 0, plaintext: Data())
-        case "ccm_enc_type1":
-            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: encPrefix, counter: 0, plaintext: devInfoType1)
-        case "ccm_enc_type2":
-            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: encPrefix, counter: 0, plaintext: devInfoType2)
-        case "ccm_enc_os":
-            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: encPrefix, counter: 0, plaintext: devInfoOS)
-        case "ccm_enc_dec_prefix":
-            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: decPrefix, counter: 0, plaintext: devInfoType2)
-        case "ccm_enc_cnt1":
-            nonceData = encryptDeviceInfoCCM(key: encKey, prefix: encPrefix, counter: 1, plaintext: devInfoType2)
-        default:
-            nonceData = phoneNonce
-        }
-
-        var confirmMsg = Data()
-        switch variant.layout {
-        case "hmac_only_f1":
-            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: phoneHmac))
-        case "hmac_only_f2":
-            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: phoneHmac))
-        case "swapped":
-            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: phoneHmac))
-            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: nonceData))
-        default:
-            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: nonceData))
-            confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: phoneHmac))
-        }
-        let accountMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: variant.accountField, bytes: confirmMsg)
-
-        var wearPacket = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
-        wearPacket.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: variant.packetID))
-        wearPacket.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 3, bytes: accountMsg))
-
-        if variant.encrypted {
-            appendPacketLog(
-                direction: .info,
-                charUUID: "AUTH",
-                hex: "",
-                note: "[\(idx + 1)/\(Self.authConfirmVariants.count)] \(variant.name) • phoneHmac=\(AuthKeyExtractor.dataToHexString(phoneHmac)) (sẽ auto-Ping #1 sau 1.5s)"
-            )
-            sendEncryptedWearPacket(wearPacket)
-            authConfirmProbeTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard !Task.isCancelled, let self, !self.didReceiveAuthConfirmReply else { return }
-                self.appendPacketLog(direction: .info, charUUID: "AUTH", hex: "", note: "Auto-Ping #1 kiểm tra kênh mã hóa 00 00 02 01...")
-                self.sendEncryptedPing()
-            }
+        guard let (ct, tag) = XiaomiVelaCrypto.aes128CCMEncrypt(
+            key: encKey,
+            nonce: ccmNonce,
+            plaintext: deviceInfoPlain,
+            tagLength: 4
+        ) else {
+            appendPacketLog(direction: .info, charUUID: "CRYPTO", hex: "", note: "Mã hóa encryptedDeviceInfo (AES-128-CCM) thất bại.")
             return
         }
+        var encryptedDeviceInfo = Data()
+        encryptedDeviceInfo.append(ct)
+        encryptedDeviceInfo.append(tag)
+
+        var confirmMsg = Data()
+        confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 1, bytes: phoneHmac))
+        confirmMsg.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 2, bytes: encryptedDeviceInfo))
+        let accountMsg = ProtobufWireCodec.encodeBytesField(fieldNumber: 32, bytes: confirmMsg)
+
+        var wearPacket = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: 1)
+        wearPacket.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: 27))
+        wearPacket.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 3, bytes: accountMsg))
 
         guard let writeChar = characteristicsByUUID[Self.xiaomiWriteUUIDString] else {
             appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Không tìm thấy 00000052 để gửi AuthConfirm.")
@@ -641,7 +527,7 @@ final class BLEManager: NSObject, ObservableObject {
             direction: .tx,
             charUUID: Self.xiaomiWriteUUIDString,
             hex: AuthKeyExtractor.dataToHexString(frame, spaced: true),
-            note: "[\(idx + 1)/\(Self.authConfirmVariants.count)] \(variant.name) (\(frame.count)B) • phoneHmac=\(AuthKeyExtractor.dataToHexString(phoneHmac))"
+            note: "Gửi AuthConfirm {1, 27} chuẩn (\(frame.count)B) • phoneHmac=\(AuthKeyExtractor.dataToHexString(phoneHmac))"
         )
     }
 
@@ -1018,6 +904,7 @@ extension BLEManager: CBCentralManagerDelegate {
             self.rssi = nil
             self.txCounter = 0
             self.rxCounter = 0
+            self.isMiWearAuthenticated = false
             self.appendPacketLog(direction: .info, charUUID: "GATT", hex: "", note: "Mất kết nối \(name): \(error?.localizedDescription ?? "clean")")
 
             if self.autoReconnectEnabled && self.bluetoothState == .poweredOn {
