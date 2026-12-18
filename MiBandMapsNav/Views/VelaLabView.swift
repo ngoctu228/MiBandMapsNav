@@ -191,6 +191,28 @@ struct VelaLabView: View {
                 .controlSize(.regular)
             }
 
+            // RPK Test Control (Enabled after MiWear authentication succeeds)
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    dismissKeyboard()
+                    bleManager.testRequestRpkList()
+                } label: {
+                    Label("Test RPK (20/1)", systemImage: "shippingbox.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
+                .controlSize(.regular)
+                .disabled(!bleManager.isMiWearAuthenticated)
+
+                Text(bleManager.isMiWearAuthenticated
+                     ? bleManager.rpkManager.lastStatus
+                     : "Bấm \"Test Auth Probe\" và chờ AuthConfirm REPLY OK để mở khóa Test RPK.")
+                    .font(.caption2)
+                    .foregroundStyle(bleManager.isMiWearAuthenticated ? .secondary : .orange)
+            }
+
             if bleManager.discoveredGATTServices.isEmpty {
                 Text("Chưa có dữ liệu GATT. Hãy bấm \"Quét toàn bộ GATT\" khi Band đang kết nối để kiểm tra các UUID thật (ví dụ FE95 / 00000051 / 00000052).")
                     .font(.caption)
