@@ -210,7 +210,7 @@ struct VelaLabView: View {
                      ? bleManager.rpkManager.lastStatus
                      : "Bấm \"Test Auth Probe\" và chờ AuthConfirm REPLY OK để mở khóa Test RPK.")
                     .font(.caption2)
-                    .foregroundStyle(bleManager.isMiWearAuthenticated ? .secondary : .orange)
+                    .foregroundStyle(bleManager.isMiWearAuthenticated ? Color.secondary : Color.orange)
             }
 
             if bleManager.discoveredGATTServices.isEmpty {
