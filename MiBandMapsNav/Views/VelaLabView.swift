@@ -5,7 +5,15 @@ import UIKit
 struct VelaLabView: View {
     @ObservedObject var bleManager: BLEManager
 
+    private enum ImportTarget {
+        case manifestSQLite
+        case rpkPackage
+    }
+
     @State private var showFileImporter = false
+    @State private var importTarget: ImportTarget = .manifestSQLite
+    @State private var rpkImportMessage: String?
+    @State private var rpkImportIsError = false
     @State private var extractedCandidates: [ExtractedKeyCandidate] = []
     @State private var extractorMessage: String?
     @State private var extractorIsError = false
@@ -82,6 +90,7 @@ struct VelaLabView: View {
             HStack(spacing: 10) {
                 Button {
                     dismissKeyboard()
+                    importTarget = .manifestSQLite
                     showFileImporter = true
                 } label: {
                     Label("Nhập manifest.sqlite", systemImage: "doc.badge.gearshape")
@@ -211,6 +220,57 @@ struct VelaLabView: View {
                      : "Bấm \"Test Auth Probe\" và chờ AuthConfirm REPLY OK để mở khóa Test RPK.")
                     .font(.caption2)
                     .foregroundStyle(bleManager.isMiWearAuthenticated ? Color.secondary : Color.orange)
+
+                Divider()
+                    .padding(.vertical, 4)
+
+                HStack(spacing: 8) {
+                    Button {
+                        dismissKeyboard()
+                        importTarget = .rpkPackage
+                        showFileImporter = true
+                    } label: {
+                        Label("Chọn file .rpk", systemImage: "doc.badge.plus")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.indigo)
+                    .controlSize(.regular)
+
+                    if bleManager.selectedRpkFileName != nil {
+                        Button("Bỏ chọn") {
+                            bleManager.clearSelectedRpkFile()
+                            rpkImportMessage = nil
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                    }
+                }
+
+                if let fileName = bleManager.selectedRpkFileName {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Đã chọn: \(fileName) (\(bleManager.selectedRpkFileSize) bytes)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.green)
+                        if let sha = bleManager.selectedRpkSha256Hex {
+                            Text("SHA-256: \(sha.prefix(24))...")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.tertiarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                if let msg = rpkImportMessage {
+                    Text(msg)
+                        .font(.caption2)
+                        .foregroundStyle(rpkImportIsError ? Color.red : Color.green)
+                }
             }
 
             if bleManager.discoveredGATTServices.isEmpty {
@@ -407,10 +467,27 @@ struct VelaLabView: View {
     private func handleImportedFileResult(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let error):
-            extractorMessage = "Không thể chọn file: \(error.localizedDescription)"
-            extractorIsError = true
+            if importTarget == .rpkPackage {
+                rpkImportMessage = "Không thể chọn file .rpk: \(error.localizedDescription)"
+                rpkImportIsError = true
+            } else {
+                extractorMessage = "Không thể chọn file: \(error.localizedDescription)"
+                extractorIsError = true
+            }
         case .success(let urls):
             guard let url = urls.first else { return }
+            if importTarget == .rpkPackage {
+                do {
+                    try bleManager.importRpkFile(from: url)
+                    rpkImportMessage = "Đã nạp \(url.lastPathComponent) (\(bleManager.selectedRpkFileSize)B)."
+                    rpkImportIsError = false
+                } catch {
+                    rpkImportMessage = "Lỗi đọc file .rpk: \(error.localizedDescription)"
+                    rpkImportIsError = true
+                }
+                return
+            }
+
             do {
                 let candidates = try AuthKeyExtractor.extractFromImportedFile(at: url)
                 extractedCandidates = candidates
