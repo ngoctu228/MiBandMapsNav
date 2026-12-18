@@ -49,6 +49,15 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var lastEventMessage: String = "Chưa quét thiết bị BLE."
     @Published private(set) var isMiWearAuthenticated: Bool = false
     @Published private(set) var isProbingSystemCommands: Bool = false
+    @Published private(set) var isRunningMatrixProbe: Bool = false
+
+    enum NonceLayout: String, CaseIterable {
+        case offset8LE = "off8_LE"
+        case offset8BE = "off8_BE"
+        case offset4LE = "off4_LE"
+        case offset4BE = "off4_BE"
+        case fixedZero = "fixed_0"
+    }
     let rpkManager = XiaomiRpkManager()
     @Published private(set) var selectedRpkFileName: String?
     @Published private(set) var selectedRpkFileSize: Int = 0
@@ -269,12 +278,29 @@ final class BLEManager: NSObject, ObservableObject {
     private var txCounter: UInt32 = 0
     private var rxCounter: UInt32 = 0
 
-    private func makeCCMNonce(prefix: Data, counter: UInt32) -> Data {
+    private func makeCCMNonce(prefix: Data, counter: UInt32, layout: NonceLayout = .offset8LE) -> Data {
         var nonce = Data()
         nonce.append(prefix) // 4 bytes
-        nonce.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // 4 bytes reserved
-        var leCounter = counter.littleEndian
-        withUnsafeBytes(of: &leCounter) { nonce.append(contentsOf: $0) } // 4 bytes
+        switch layout {
+        case .offset8LE:
+            nonce.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+            var v = counter.littleEndian
+            withUnsafeBytes(of: &v) { nonce.append(contentsOf: $0) }
+        case .offset8BE:
+            nonce.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+            var v = counter.bigEndian
+            withUnsafeBytes(of: &v) { nonce.append(contentsOf: $0) }
+        case .offset4LE:
+            var v = counter.littleEndian
+            withUnsafeBytes(of: &v) { nonce.append(contentsOf: $0) }
+            nonce.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+        case .offset4BE:
+            var v = counter.bigEndian
+            withUnsafeBytes(of: &v) { nonce.append(contentsOf: $0) }
+            nonce.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+        case .fixedZero:
+            nonce.append(contentsOf: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        }
         return nonce // Total 12 bytes
     }
 
@@ -386,14 +412,8 @@ final class BLEManager: NSObject, ObservableObject {
             // 2. Real AuthConfirm response: WearPacket #1=1, #2=27 with non-error payload (e.g. #33 / 8a 02)
             if body.count >= 4 && body[0] == 0x08 && body[1] == 0x01 && body[2] == 0x10 && body[3] == 0x1B {
                 isMiWearAuthenticated = true
-                let note = "AuthConfirm REPLY OK {00 00 02 02} • \(fields)"
-                return (note, { [weak self] in
-                    Task { [weak self] in
-                        try? await Task.sleep(nanoseconds: 300_000_000)
-                        guard !Task.isCancelled, let self else { return }
-                        self.sendEncryptedPing()
-                    }
-                })
+                let note = "AuthConfirm REPLY OK {00 00 02 02} • \(fields) [v10: Sẵn sàng chạy Matrix Probe]"
+                return (note, nil)
             }
             return ("Auth/Plain {00 00 02 02} • \(fields)", nil)
         } else if encFlag == 0x01 {
@@ -402,33 +422,24 @@ final class BLEManager: NSObject, ObservableObject {
                body.count > 4 {
                 let ciphertext = Data(body.dropLast(4))
                 let tag = Data(body.suffix(4))
-                // Try counter=0 first (confirmed on Xiaomi Smart Band 8 Pro E254)
-                let fixedNonce = makeCCMNonce(prefix: noncePrefix, counter: 0)
-                if let plaintext = XiaomiVelaCrypto.aes128CCMDecrypt(
-                    key: decKey,
-                    nonce: fixedNonce,
-                    ciphertext: ciphertext,
-                    tag: tag
-                ) {
-                    let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
-                    return ("Decrypted Frame {00 00 02 01} • \(fields)", { [weak self] in
-                        self?.forwardDecryptedPacketToRpkManager(plaintext)
-                    })
-                }
-                // Fallback to incrementing rxCounter if firmware uses sequential nonces
-                let seqNonce = makeCCMNonce(prefix: noncePrefix, counter: rxCounter)
-                if let plaintext = XiaomiVelaCrypto.aes128CCMDecrypt(
-                    key: decKey,
-                    nonce: seqNonce,
-                    ciphertext: ciphertext,
-                    tag: tag
-                ) {
-                    let currentSeq = rxCounter
-                    rxCounter &+= 1
-                    let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
-                    return ("Decrypted Frame #\(currentSeq) {00 00 02 01} • \(fields)", { [weak self] in
-                        self?.forwardDecryptedPacketToRpkManager(plaintext)
-                    })
+                // Try all nonce layouts with counter=0, rxCounter, and rxCounter+1
+                let candidateCounters: [UInt32] = Array(Set([0, rxCounter, rxCounter &+ 1])).sorted()
+                for layout in NonceLayout.allCases {
+                    for candidateCounter in candidateCounters {
+                        let candidateNonce = makeCCMNonce(prefix: noncePrefix, counter: candidateCounter, layout: layout)
+                        if let plaintext = XiaomiVelaCrypto.aes128CCMDecrypt(
+                            key: decKey,
+                            nonce: candidateNonce,
+                            ciphertext: ciphertext,
+                            tag: tag
+                        ) {
+                            rxCounter = candidateCounter &+ 1
+                            let fields = ProtobufWireCodec.inspectFields(in: plaintext).joined(separator: " | ")
+                            return ("Decrypted Frame [\(layout.rawValue)#\(candidateCounter)] {00 00 02 01} • \(fields)", { [weak self] in
+                                self?.forwardDecryptedPacketToRpkManager(plaintext)
+                            })
+                        }
+                    }
                 }
             }
             return ("Encrypted Frame {00 00 02 01} (\(body.count)B) [chưa giải mã được]", nil)
@@ -745,6 +756,154 @@ final class BLEManager: NSObject, ObservableObject {
                 charUUID: "SYS",
                 hex: "",
                 note: "Đã gửi xong System (2/0..5). Kiểm tra phản hồi RX 00 00 02 01 từ Band 8 Pro."
+            )
+        }
+    }
+
+    /// Sends a single WearPacket using an explicit nonce layout, counter, and header flag for BLEManagerv10 diagnostics.
+    private func sendWearPacketVariant(
+        _ wearPacket: Data,
+        layout: NonceLayout,
+        counter: UInt32,
+        encrypted: Bool,
+        label: String
+    ) {
+        guard let writeChar = characteristicsByUUID[Self.xiaomiWriteUUIDString] else {
+            appendPacketLog(direction: .info, charUUID: "V10", hex: "", note: "Không thấy 00000052.")
+            return
+        }
+        let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.write) ? .withResponse : .withoutResponse
+
+        if !encrypted {
+            var frame = Data([0x00, 0x00, 0x02, 0x02])
+            frame.append(wearPacket)
+            activePeripheral?.writeValue(frame, for: writeChar, type: writeType)
+            appendPacketLog(
+                direction: .tx,
+                charUUID: Self.xiaomiWriteUUIDString,
+                hex: AuthKeyExtractor.dataToHexString(frame, spaced: true),
+                note: "V10 [PLAIN 0202] \(label) (\(frame.count)B)"
+            )
+            return
+        }
+
+        guard let encKey = derivedEncryptionKey,
+              let noncePrefix = derivedEncryptionNoncePrefix else {
+            appendPacketLog(direction: .info, charUUID: "V10", hex: "", note: "Chưa có session key.")
+            return
+        }
+
+        let nonce = makeCCMNonce(prefix: noncePrefix, counter: counter, layout: layout)
+        guard let (ciphertext, tag) = XiaomiVelaCrypto.aes128CCMEncrypt(
+            key: encKey,
+            nonce: nonce,
+            plaintext: wearPacket,
+            tagLength: 4
+        ) else {
+            appendPacketLog(direction: .info, charUUID: "V10", hex: "", note: "AES-CCM lỗi cho \(label)")
+            return
+        }
+
+        var frame = Data([0x00, 0x00, 0x02, 0x01])
+        frame.append(ciphertext)
+        frame.append(tag)
+        activePeripheral?.writeValue(frame, for: writeChar, type: writeType)
+        appendPacketLog(
+            direction: .tx,
+            charUUID: Self.xiaomiWriteUUIDString,
+            hex: AuthKeyExtractor.dataToHexString(frame, spaced: true),
+            note: "V10 [\(layout.rawValue) c=\(counter)] \(label) (\(frame.count)B)"
+        )
+    }
+
+    private func buildWearPacket(type: UInt64, id: UInt64, emptyPayloadField3: Bool) -> Data {
+        var packet = ProtobufWireCodec.encodeVarintField(fieldNumber: 1, value: type)
+        packet.append(ProtobufWireCodec.encodeVarintField(fieldNumber: 2, value: id))
+        if emptyPayloadField3 {
+            packet.append(ProtobufWireCodec.encodeBytesField(fieldNumber: 3, bytes: Data()))
+        }
+        return packet
+    }
+
+    /// BLEManagerv10 All-in-One probe:
+    /// Tests all possible nonce layouts (off8/off4, LE/BE, fixed 0), counter 0 & 1,
+    /// empty #3 payload vs no #3, plain 00 00 02 02 vs encrypted 00 00 02 01,
+    /// and opcodes System (2/1, 2/2) + RPK (20/1).
+    func runV10AllCasesMatrixProbe() {
+        guard isMiWearAuthenticated else {
+            appendPacketLog(
+                direction: .info,
+                charUUID: "V10",
+                hex: "",
+                note: "Chưa xác thực MiWear. Hãy bấm Test Auth Probe trước."
+            )
+            return
+        }
+        guard !isRunningMatrixProbe else { return }
+
+        isRunningMatrixProbe = true
+        appendPacketLog(
+            direction: .info,
+            charUUID: "V10",
+            hex: "",
+            note: "=== BẮT ĐẦU V10 MATRIX PROBE (14 trường hợp) ==="
+        )
+
+        struct ProbeCase {
+            let label: String
+            let type: UInt64
+            let id: UInt64
+            let emptyField3: Bool
+            let encrypted: Bool
+            let layout: NonceLayout
+            let counter: UInt32
+        }
+
+        let cases: [ProbeCase] = [
+            // A. Plain header 00 00 02 02 sanity checks (see if firmware replies or returns error code)
+            .init(label: "Sys 2/1", type: 2, id: 1, emptyField3: false, encrypted: false, layout: .fixedZero, counter: 0),
+            .init(label: "RPK 20/1", type: 20, id: 1, emptyField3: false, encrypted: false, layout: .fixedZero, counter: 0),
+
+            // B. Encrypted 00 00 02 01 — System 2/1 across all nonce layouts & counter 0/1
+            .init(label: "Sys 2/1", type: 2, id: 1, emptyField3: false, encrypted: true, layout: .fixedZero, counter: 0),
+            .init(label: "Sys 2/1", type: 2, id: 1, emptyField3: false, encrypted: true, layout: .offset8LE, counter: 1),
+            .init(label: "Sys 2/1", type: 2, id: 1, emptyField3: false, encrypted: true, layout: .offset8BE, counter: 1),
+            .init(label: "Sys 2/1", type: 2, id: 1, emptyField3: false, encrypted: true, layout: .offset4LE, counter: 1),
+            .init(label: "Sys 2/1", type: 2, id: 1, emptyField3: false, encrypted: true, layout: .offset4BE, counter: 1),
+
+            // C. Encrypted 00 00 02 01 — With empty payload field #3 (1a 00)
+            .init(label: "Sys 2/1 #3={}", type: 2, id: 1, emptyField3: true, encrypted: true, layout: .fixedZero, counter: 0),
+            .init(label: "Sys 2/1 #3={}", type: 2, id: 1, emptyField3: true, encrypted: true, layout: .offset8LE, counter: 1),
+            .init(label: "Sys 2/1 #3={}", type: 2, id: 1, emptyField3: true, encrypted: true, layout: .offset4LE, counter: 1),
+
+            // D. Encrypted 00 00 02 01 — RPK 20/1 across key nonce layouts
+            .init(label: "RPK 20/1", type: 20, id: 1, emptyField3: false, encrypted: true, layout: .fixedZero, counter: 0),
+            .init(label: "RPK 20/1", type: 20, id: 1, emptyField3: false, encrypted: true, layout: .offset8LE, counter: 1),
+            .init(label: "RPK 20/1 #3={}", type: 20, id: 1, emptyField3: true, encrypted: true, layout: .fixedZero, counter: 0),
+            .init(label: "RPK 20/1 #3={}", type: 20, id: 1, emptyField3: true, encrypted: true, layout: .offset4LE, counter: 1),
+        ]
+
+        Task { [weak self] in
+            defer {
+                self?.isRunningMatrixProbe = false
+            }
+            for item in cases {
+                guard let self, self.isMiWearAuthenticated, !Task.isCancelled else { return }
+                let packet = self.buildWearPacket(type: item.type, id: item.id, emptyPayloadField3: item.emptyField3)
+                self.sendWearPacketVariant(
+                    packet,
+                    layout: item.layout,
+                    counter: item.counter,
+                    encrypted: item.encrypted,
+                    label: item.label
+                )
+                try? await Task.sleep(nanoseconds: 550_000_000)
+            }
+            self?.appendPacketLog(
+                direction: .info,
+                charUUID: "V10",
+                hex: "",
+                note: "=== HOÀN TẤT V10 MATRIX PROBE (14/14). Copy Log gửi để chốt format ==="
             )
         }
     }
