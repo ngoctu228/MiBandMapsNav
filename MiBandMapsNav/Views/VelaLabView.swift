@@ -233,6 +233,22 @@ struct VelaLabView: View {
                     .disabled(!bleManager.isMiWearAuthenticated || bleManager.isProbingSystemCommands)
                 }
 
+                Button {
+                    dismissKeyboard()
+                    bleManager.runV10AllCasesMatrixProbe()
+                } label: {
+                    Label(
+                        bleManager.isRunningMatrixProbe ? "Đang chạy V10 Probe (14 ca)..." : "Chạy V10 Matrix Probe (14 ca)",
+                        systemImage: "flask.fill"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.regular)
+                .disabled(!bleManager.isMiWearAuthenticated || bleManager.isRunningMatrixProbe)
+
                 Text(bleManager.isMiWearAuthenticated
                      ? bleManager.rpkManager.lastStatus
                      : "Bấm \"Test Auth Probe\" và chờ AuthConfirm REPLY OK để mở khóa Test RPK.")
