@@ -47,6 +47,40 @@ enum ManeuverType: String, Codable, CaseIterable {
         }
     }
 
+    /// Key sent inside JSON `dir` to `MiBandNav.rpk` (`navCore.js` `DIR_META`).
+    var rpkDirKey: String {
+        switch self {
+        case .straight: return "straight"
+        case .turnLeft: return "turn_left"
+        case .turnRight: return "turn_right"
+        case .slightLeft: return "slight_left"
+        case .slightRight: return "slight_right"
+        case .sharpLeft: return "sharp_left"
+        case .sharpRight: return "sharp_right"
+        case .uTurn: return "u_turn"
+        case .roundabout: return "roundabout"
+        case .merge: return "merge"
+        case .ramp: return "ramp"
+        case .arrive: return "arrive"
+        }
+    }
+
+    var bandArrowSymbol: String {
+        switch self {
+        case .straight: return "↑"
+        case .turnLeft: return "←"
+        case .turnRight: return "→"
+        case .slightLeft: return "↖"
+        case .slightRight: return "↗"
+        case .sharpLeft: return "↙"
+        case .sharpRight: return "↘"
+        case .uTurn: return "↺"
+        case .roundabout: return "↻"
+        case .merge, .ramp: return "⤴"
+        case .arrive: return "★"
+        }
+    }
+
     /// Ultra-short 1-2 word uppercase action optimized for 0.5s glance on Mi Band 8 Pro.
     var bandActionUppercase: String {
         switch self {
@@ -321,12 +355,72 @@ enum TravelMode: String, CaseIterable, Identifiable {
         case .walking: return "walking"
         }
     }
+
+    var osrmProfile: String {
+        switch self {
+        case .driving, .twoWheeler: return "driving"
+        case .walking: return "foot"
+        }
+    }
+}
+
+enum RouteProvider: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case osrm = "osrm"
+    case appleMaps = "apple_maps"
+    case googleMaps = "google_maps"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "Tự động (OSM + Apple)"
+        case .osrm: return "OpenStreetMap (Miễn phí)"
+        case .appleMaps: return "Apple Maps (Miễn phí)"
+        case .googleMaps: return "Google Maps (Link / Key)"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .auto: return "Auto"
+        case .osrm: return "OSRM"
+        case .appleMaps: return "Apple"
+        case .googleMaps: return "Google"
+        }
+    }
 }
 
 enum RouteSource: String {
     case simulation = "Giả lập (Mock Route)"
+    case osrm = "OpenStreetMap (OSRM)"
     case googleMaps = "Google Directions API"
-    case appleMapsFallback = "Apple Maps (Fallback)"
+    case appleMapsFallback = "Apple Maps"
+
+    var shortTag: String {
+        switch self {
+        case .simulation: return "MOCK"
+        case .osrm: return "OSRM"
+        case .googleMaps: return "GMAP"
+        case .appleMapsFallback: return "AMAP"
+        }
+    }
+}
+
+struct PlaceSuggestion: Identifiable, Equatable {
+    let id = UUID()
+    let title: String
+    let subtitle: String
+    let coordinate: CLLocationCoordinate2D
+    let sourceLabel: String
+
+    static func == (lhs: PlaceSuggestion, rhs: PlaceSuggestion) -> Bool {
+        lhs.id == rhs.id
+    }
+
+    var queryString: String {
+        "\(coordinate.latitude),\(coordinate.longitude)"
+    }
 }
 
 struct BLEDeviceInfo: Identifiable, Equatable {

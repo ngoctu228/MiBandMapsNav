@@ -15,14 +15,33 @@ final class NavigationManager: NSObject, ObservableObject {
             UserDefaults.standard.set(travelMode.rawValue, forKey: AppConstants.UserDefaultsKeys.travelMode)
         }
     }
+    @Published var routeProvider: RouteProvider {
+        didSet {
+            UserDefaults.standard.set(routeProvider.rawValue, forKey: AppConstants.UserDefaultsKeys.routeProvider)
+        }
+    }
     @Published var useAppleMapsFallback: Bool {
         didSet {
             UserDefaults.standard.set(useAppleMapsFallback, forKey: AppConstants.UserDefaultsKeys.useAppleMapsFallback)
         }
     }
+    @Published var streamToRpkEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(streamToRpkEnabled, forKey: AppConstants.UserDefaultsKeys.streamToRpkEnabled)
+        }
+    }
+    @Published var ancsFallbackEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(ancsFallbackEnabled, forKey: AppConstants.UserDefaultsKeys.ancsFallbackEnabled)
+        }
+    }
 
     @Published private(set) var locationAuthStatus: CLAuthorizationStatus = .notDetermined
     @Published private(set) var currentLocation: CLLocation?
+    @Published private(set) var currentSpeedKmh: Int = 0
+    @Published private(set) var placeSuggestions: [PlaceSuggestion] = []
+    @Published private(set) var isSearchingPlaces: Bool = false
+
     @Published private(set) var isNavigating: Bool = false
     @Published private(set) var isSimulationMode: Bool = false
     @Published private(set) var isLoadingRoute: Bool = false
@@ -30,6 +49,7 @@ final class NavigationManager: NSObject, ObservableObject {
     @Published private(set) var routeDestinationName: String = ""
     @Published private(set) var totalDurationText: String = ""
     @Published private(set) var steps: [NavigationStep] = []
+    @Published private(set) var routePolyline: [CLLocationCoordinate2D] = []
     @Published private(set) var currentStepIndex: Int = 0
     @Published private(set) var remainingMetersToTurn: Int = 0
     @Published private(set) var statusBannerMessage: String = "Sẵn sàng dẫn đường."
@@ -54,14 +74,22 @@ final class NavigationManager: NSObject, ObservableObject {
 
     private let locationManager = CLLocationManager()
     private let notificationDispatcher: NotificationDispatcher
+    private let rpkManager: XiaomiRpkManager?
     private var simulationTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    private var lastVibratedMilestoneByStep: [Int: AlertMilestone] = [:]
 
-    init(notificationDispatcher: NotificationDispatcher) {
+    init(notificationDispatcher: NotificationDispatcher, rpkManager: XiaomiRpkManager? = nil) {
         self.notificationDispatcher = notificationDispatcher
+        self.rpkManager = rpkManager
         self.googleAPIKey = UserDefaults.standard.string(forKey: AppConstants.UserDefaultsKeys.googleAPIKey) ?? ""
         let savedMode = UserDefaults.standard.string(forKey: AppConstants.UserDefaultsKeys.travelMode) ?? TravelMode.twoWheeler.rawValue
         self.travelMode = TravelMode(rawValue: savedMode) ?? .twoWheeler
+        let savedProvider = UserDefaults.standard.string(forKey: AppConstants.UserDefaultsKeys.routeProvider) ?? RouteProvider.auto.rawValue
+        self.routeProvider = RouteProvider(rawValue: savedProvider) ?? .auto
         self.useAppleMapsFallback = UserDefaults.standard.object(forKey: AppConstants.UserDefaultsKeys.useAppleMapsFallback) as? Bool ?? true
+        self.streamToRpkEnabled = UserDefaults.standard.object(forKey: AppConstants.UserDefaultsKeys.streamToRpkEnabled) as? Bool ?? true
+        self.ancsFallbackEnabled = UserDefaults.standard.object(forKey: AppConstants.UserDefaultsKeys.ancsFallbackEnabled) as? Bool ?? true
         super.init()
 
         locationManager.delegate = self
@@ -84,11 +112,48 @@ final class NavigationManager: NSObject, ObservableObject {
         }
     }
 
+    func searchPlacesDebounced(_ query: String) {
+        searchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2,
+              !trimmed.lowercased().contains("http"),
+              PlaceSearchService.parseCoordinateString(trimmed) == nil else {
+            placeSuggestions = []
+            isSearchingPlaces = false
+            return
+        }
+
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.isSearchingPlaces = true
+            let results = await PlaceSearchService.search(query: trimmed, near: self.currentLocation?.coordinate)
+            if !Task.isCancelled {
+                self.placeSuggestions = results
+                self.isSearchingPlaces = false
+            }
+        }
+    }
+
+    func selectSuggestion(_ suggestion: PlaceSuggestion) {
+        searchTask?.cancel()
+        placeSuggestions = []
+        destinationInput = suggestion.queryString
+        routeDestinationName = suggestion.title
+        statusBannerMessage = "Đã chọn: \(suggestion.title)"
+    }
+
+    func clearSuggestions() {
+        searchTask?.cancel()
+        placeSuggestions = []
+    }
+
     func handleIncomingDestinationText(_ rawText: String, autoStartIfPossible: Bool = false) {
         Task {
             let parsed = await RouteLinkParser.extractDestinationQuery(from: rawText)
             self.destinationInput = parsed
-            self.statusBannerMessage = "Đã nhận điểm đến từ liên kết: \(parsed)"
+            self.placeSuggestions = []
+            self.statusBannerMessage = "Đã nhận điểm đến: \(parsed)"
             if autoStartIfPossible && !parsed.isEmpty {
                 await self.startLiveNavigation()
             }
@@ -97,9 +162,10 @@ final class NavigationManager: NSObject, ObservableObject {
 
     func startLiveNavigation() async {
         errorMessage = nil
+        clearSuggestions()
         let rawInput = destinationInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawInput.isEmpty else {
-            errorMessage = "Vui lòng nhập điểm đến hoặc dán link chia sẻ từ Google Maps."
+            errorMessage = "Vui lòng nhập tên địa điểm, tọa độ hoặc dán link Google Maps."
             return
         }
 
@@ -113,13 +179,12 @@ final class NavigationManager: NSObject, ObservableObject {
         }
 
         isLoadingRoute = true
-        statusBannerMessage = "Đang phân tích điểm đến & tải lộ trình..."
-        stopNavigation()
+        statusBannerMessage = "Đang tìm lộ trình qua \(routeProvider.shortBadge)..."
+        stopNavigation(notifyWatchStop: false)
 
         let resolvedQuery = await RouteLinkParser.extractDestinationQuery(from: rawInput)
         destinationInput = resolvedQuery
 
-        // Ensure we have a current GPS fix
         if currentLocation == nil {
             locationManager.startUpdatingLocation()
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -127,29 +192,19 @@ final class NavigationManager: NSObject, ObservableObject {
 
         guard let originCoord = currentLocation?.coordinate else {
             isLoadingRoute = false
-            errorMessage = "Chưa lấy được tọa độ GPS hiện tại. Hãy thử lại ở nơi thoáng sóng hoặc bật Simulation Mode."
+            errorMessage = "Chưa lấy được tọa độ GPS hiện tại. Hãy thử lại ở nơi thoáng sóng hoặc bấm Chạy thử."
             return
         }
 
         do {
-            let result: RouteResult
-            let trimmedKey = googleAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedKey.isEmpty {
-                result = try await GoogleDirectionsService.fetchGoogleRoute(
-                    origin: originCoord,
-                    destination: resolvedQuery,
-                    travelMode: travelMode,
-                    apiKey: trimmedKey
-                )
-            } else if useAppleMapsFallback {
-                result = try await GoogleDirectionsService.fetchAppleMapsFallbackRoute(
-                    origin: originCoord,
-                    destinationQuery: resolvedQuery,
-                    travelMode: travelMode
-                )
-            } else {
-                throw DirectionsError.missingAPIKey
-            }
+            let result = try await GoogleDirectionsService.fetchRoute(
+                origin: originCoord,
+                destinationQuery: resolvedQuery,
+                travelMode: travelMode,
+                provider: routeProvider,
+                googleAPIKey: googleAPIKey,
+                useAppleMapsFallback: useAppleMapsFallback
+            )
 
             isLoadingRoute = false
             beginRoute(result, simulation: false)
@@ -162,11 +217,12 @@ final class NavigationManager: NSObject, ObservableObject {
 
     func startSimulation() {
         errorMessage = nil
-        stopNavigation()
+        clearSuggestions()
+        stopNavigation(notifyWatchStop: false)
 
         let mock = GoogleDirectionsService.mockSimulationRoute()
         beginRoute(mock, simulation: true)
-        statusBannerMessage = "Đang chạy giả lập (mỗi 5 giây cập nhật 1 chặng/mốc khoảng cách)."
+        statusBannerMessage = "Đang chạy giả lập (mỗi 5s cập nhật real-time lên Band 8 Pro & ANCS)."
 
         simulationTask = Task { [weak self] in
             guard let self else { return }
@@ -179,31 +235,29 @@ final class NavigationManager: NSObject, ObservableObject {
                 if step.maneuver == .arrive {
                     self.currentStepIndex = stepIndex
                     self.remainingMetersToTurn = 0
-                    self.notificationDispatcher.evaluateAndDispatch(
+                    self.currentSpeedKmh = 0
+                    self.dispatchNavigationOutputs(
                         step: step,
                         remainingMeters: 0,
-                        remainingToDestinationMeters: 0,
                         isNewStep: true,
                         isArrived: true
                     )
                     self.statusBannerMessage = "Giả lập hoàn tất: Đã đến đích!"
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
                     if !Task.isCancelled {
-                        self.isNavigating = false
-                        self.isSimulationMode = false
+                        self.stopNavigation(notifyWatchStop: true)
                     }
                     return
                 }
 
-                // Step entry ("passed previous turn") + distance checkpoints every 5 seconds
                 for (tickIndex, distance) in checkpoints.enumerated() {
                     guard !Task.isCancelled else { return }
                     self.currentStepIndex = stepIndex
                     self.remainingMetersToTurn = distance
-                    self.notificationDispatcher.evaluateAndDispatch(
+                    self.currentSpeedKmh = [42, 38, 25][tickIndex]
+                    self.dispatchNavigationOutputs(
                         step: step,
                         remainingMeters: distance,
-                        remainingToDestinationMeters: self.remainingToDestinationMeters,
                         isNewStep: tickIndex == 0,
                         isArrived: false
                     )
@@ -213,21 +267,27 @@ final class NavigationManager: NSObject, ObservableObject {
         }
     }
 
-    func stopNavigation() {
+    func stopNavigation(notifyWatchStop: Bool = true) {
         simulationTask?.cancel()
         simulationTask = nil
         isNavigating = false
         isSimulationMode = false
+        currentSpeedKmh = 0
         locationManager.allowsBackgroundLocationUpdates = false
         if locationAuthStatus != .authorizedAlways && locationAuthStatus != .authorizedWhenInUse {
             locationManager.stopUpdatingLocation()
+        }
+        if notifyWatchStop && streamToRpkEnabled {
+            rpkManager?.sendNavigationStop(reason: "Đã dừng dẫn đường")
         }
         statusBannerMessage = "Đã dừng dẫn đường."
     }
 
     private func beginRoute(_ result: RouteResult, simulation: Bool) {
         notificationDispatcher.resetSession()
+        lastVibratedMilestoneByStep.removeAll()
         steps = result.steps
+        routePolyline = result.polyline
         routeDestinationName = result.destinationName
         totalDurationText = result.totalDurationText
         routeSource = result.source
@@ -237,12 +297,12 @@ final class NavigationManager: NSObject, ObservableObject {
 
         if let first = steps.first {
             remainingMetersToTurn = first.distanceMeters
+            statusBannerMessage = "Đang dẫn đường (\(result.source.shortTag)): \(result.destinationName)"
             if !simulation {
                 enableBackgroundGPS()
-                notificationDispatcher.evaluateAndDispatch(
+                dispatchNavigationOutputs(
                     step: first,
                     remainingMeters: first.distanceMeters,
-                    remainingToDestinationMeters: remainingToDestinationMeters,
                     isNewStep: true,
                     isArrived: first.maneuver == .arrive
                 )
@@ -259,6 +319,10 @@ final class NavigationManager: NSObject, ObservableObject {
     }
 
     private func processLiveLocationUpdate(_ location: CLLocation) {
+        if location.speed >= 0 {
+            currentSpeedKmh = max(0, Int((location.speed * 3.6).rounded()))
+        }
+
         guard isNavigating, !isSimulationMode, steps.indices.contains(currentStepIndex) else {
             return
         }
@@ -268,16 +332,16 @@ final class NavigationManager: NSObject, ObservableObject {
             let destLocation = CLLocation(latitude: step.endCoordinate.latitude, longitude: step.endCoordinate.longitude)
             let dist = Int(location.distance(from: destLocation))
             remainingMetersToTurn = dist
-            if dist <= 30 {
-                notificationDispatcher.evaluateAndDispatch(
-                    step: step,
-                    remainingMeters: 0,
-                    remainingToDestinationMeters: 0,
-                    isNewStep: true,
-                    isArrived: true
-                )
+            let isArrived = dist <= 30
+            dispatchNavigationOutputs(
+                step: step,
+                remainingMeters: isArrived ? 0 : dist,
+                isNewStep: false,
+                isArrived: isArrived
+            )
+            if isArrived {
                 statusBannerMessage = "Đã đến đích!"
-                stopNavigation()
+                stopNavigation(notifyWatchStop: true)
             }
             return
         }
@@ -286,7 +350,6 @@ final class NavigationManager: NSObject, ObservableObject {
         let remaining = Int(location.distance(from: turnLocation))
         remainingMetersToTurn = remaining
 
-        // When user passes within 25m of the turn coordinate, advance to the next step
         if remaining <= 25, currentStepIndex + 1 < steps.count {
             currentStepIndex += 1
             let newStep = steps[currentStepIndex]
@@ -295,26 +358,82 @@ final class NavigationManager: NSObject, ObservableObject {
             remainingMetersToTurn = newRemaining
 
             let isArrived = newStep.maneuver == .arrive && newRemaining <= 30
-            notificationDispatcher.evaluateAndDispatch(
+            dispatchNavigationOutputs(
                 step: newStep,
                 remainingMeters: newRemaining,
-                remainingToDestinationMeters: remainingToDestinationMeters,
                 isNewStep: true,
                 isArrived: isArrived
             )
             if isArrived {
-                stopNavigation()
+                stopNavigation(notifyWatchStop: true)
             }
             return
         }
 
-        notificationDispatcher.evaluateAndDispatch(
+        dispatchNavigationOutputs(
             step: step,
             remainingMeters: remaining,
-            remainingToDestinationMeters: remainingToDestinationMeters,
             isNewStep: false,
             isArrived: false
         )
+    }
+
+    private func dispatchNavigationOutputs(
+        step: NavigationStep,
+        remainingMeters: Int,
+        isNewStep: Bool,
+        isArrived: Bool
+    ) {
+        if ancsFallbackEnabled {
+            notificationDispatcher.evaluateAndDispatch(
+                step: step,
+                remainingMeters: remainingMeters,
+                remainingToDestinationMeters: remainingToDestinationMeters,
+                isNewStep: isNewStep,
+                isArrived: isArrived
+            )
+        }
+
+        if streamToRpkEnabled {
+            let vib = computeVibrationLevel(stepIndex: step.index, remainingMeters: remainingMeters, isNewStep: isNewStep, isArrived: isArrived)
+            rpkManager?.sendNavigationUpdate(
+                step: step,
+                nextStep: nextStep,
+                remainingToTurnMeters: remainingMeters,
+                remainingToDestinationMeters: remainingToDestinationMeters,
+                etaText: totalDurationText,
+                speedKmh: currentSpeedKmh,
+                sourceTag: routeSource.shortTag,
+                isNewStep: isNewStep,
+                isArrived: isArrived,
+                vibrateLevel: vib
+            )
+        }
+    }
+
+    private func computeVibrationLevel(stepIndex: Int, remainingMeters: Int, isNewStep: Bool, isArrived: Bool) -> Int {
+        if isArrived {
+            return 2
+        }
+        let milestone: AlertMilestone?
+        if remainingMeters <= 35 {
+            milestone = .m30
+        } else if remainingMeters <= 115 {
+            milestone = .m100
+        } else if remainingMeters <= 320 {
+            milestone = .m300
+        } else if isNewStep {
+            milestone = .passedTurn
+        } else {
+            milestone = nil
+        }
+
+        guard let m = milestone else { return 0 }
+        if lastVibratedMilestoneByStep[stepIndex] == m {
+            return 0
+        }
+        lastVibratedMilestoneByStep[stepIndex] = m
+        return 1
     }
 }
 

@@ -8,8 +8,8 @@ options:
 
 settings:
   base:
-    SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.0"
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.9.0"
     CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MACCATALYST: "NO"
@@ -25,6 +25,8 @@ targets:
         excludes:
           - "*.plist"
           - "*.entitlements"
+          - "**/.gitkeep"
+          - "**/*.md"
       - path: Shared
     settings:
       base:
@@ -35,6 +37,9 @@ targets:
         CODE_SIGN_ENTITLEMENTS: MiBandMapsNav/MiBandMapsNav.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lsqlite3"
     dependencies:
       - target: ShareExtension
         embed: true

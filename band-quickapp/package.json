@@ -1,0 +1,14 @@
+{
+  "name": "miband8pro-nav-quickapp",
+  "version": "0.9.0",
+  "description": "Real-time turn-by-turn navigation QuickApp (.rpk) for Xiaomi Smart Band 8 Pro (Vela OS)",
+  "private": true,
+  "scripts": {
+    "build": "aiot build",
+    "release": "aiot release",
+    "test": "node --test tests/quickapp.test.js"
+  },
+  "devDependencies": {
+    "aiot-toolkit": "^2.0.5"
+  }
+}

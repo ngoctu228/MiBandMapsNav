@@ -1,0 +1,212 @@
+<template>
+  <div class="root">
+    <div class="header">
+      <div class="back-btn" onclick="goBack">
+        <text class="back-icon">‹</text>
+      </div>
+      <text class="title">Kết nối iPhone</text>
+    </div>
+
+    <div class="card">
+      <div class="status-row">
+        <div class="dot {{ connected ? 'dot-on' : 'dot-off' }}"></div>
+        <text class="status-text">{{ connected ? 'Đã kết nối Interconnect' : 'Đang chờ iPhone' }}</text>
+      </div>
+      <text class="sub-text">{{ lastEvent }}</text>
+    </div>
+
+    <div class="card">
+      <div class="stat-row">
+        <text class="stat-label">Phiên bản</text>
+        <text class="stat-val">{{ version }}</text>
+      </div>
+      <div class="stat-row">
+        <text class="stat-label">Gói đã nhận</text>
+        <text class="stat-val">{{ rxCount }}</text>
+      </div>
+      <div class="stat-row">
+        <text class="stat-label">Màn hình</text>
+        <text class="stat-val">336 × 480</text>
+      </div>
+      <div class="stat-row">
+        <text class="stat-label">Gói ID</text>
+        <text class="stat-val">com.mibandmaps.nav</text>
+      </div>
+    </div>
+
+    <div class="ping-btn" onclick="sendPing">
+      <text class="ping-text">Gửi Ping kiểm tra BLE</text>
+    </div>
+  </div>
+</template>
+
+<script>
+import router from '@system.router'
+import {
+  initInterconnect,
+  subscribeNavEvents,
+  getBridgeSnapshot,
+  sendPingToPhone
+} from '../../common/interconnectBridge'
+
+export default {
+  private: {
+    version: '0.9.0-beta',
+    connected: false,
+    rxCount: 0,
+    lastEvent: 'Sẵn sàng',
+    unsub: null
+  },
+  onInit() {
+    const self = this
+    initInterconnect()
+    this.unsub = subscribeNavEvents((evt, detail) => {
+      const snap = getBridgeSnapshot()
+      self.connected = !!snap.connected
+      self.rxCount = snap.rxCount
+      self.lastEvent = (detail && detail.lastEvent) ? detail.lastEvent : snap.lastEvent
+    })
+    this.refresh()
+  },
+  onShow() {
+    initInterconnect()
+    this.refresh()
+  },
+  onDestroy() {
+    if (this.unsub) {
+      this.unsub()
+      this.unsub = null
+    }
+  },
+  refresh() {
+    const snap = getBridgeSnapshot()
+    this.version = snap.version
+    this.connected = !!snap.connected
+    this.rxCount = snap.rxCount
+    this.lastEvent = snap.lastEvent
+  },
+  sendPing() {
+    sendPingToPhone()
+    this.lastEvent = 'Đã gửi pong tới iPhone'
+  },
+  goBack() {
+    router.back()
+  }
+}
+</script>
+
+<style>
+.root {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+  flex-direction: column;
+  padding-top: 24px;
+  padding-bottom: 22px;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+
+.header {
+  flex-direction: row;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.back-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 20px;
+  background-color: #18181b;
+  justify-content: center;
+  align-items: center;
+  margin-right: 12px;
+}
+
+.back-icon {
+  color: #ffffff;
+  font-size: 26px;
+}
+
+.title {
+  color: #ffffff;
+  font-size: 22px;
+  font-weight: bold;
+}
+
+.card {
+  width: 304px;
+  background-color: #141418;
+  border-radius: 18px;
+  padding: 14px;
+  flex-direction: column;
+  margin-bottom: 14px;
+}
+
+.status-row {
+  flex-direction: row;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 6px;
+  margin-right: 8px;
+}
+
+.dot-on {
+  background-color: #22c55e;
+}
+
+.dot-off {
+  background-color: #f59e0b;
+}
+
+.status-text {
+  color: #ffffff;
+  font-size: 18px;
+  font-weight: bold;
+}
+
+.sub-text {
+  color: #a1a1aa;
+  font-size: 15px;
+  lines: 2;
+}
+
+.stat-row {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.stat-label {
+  color: #a1a1aa;
+  font-size: 15px;
+}
+
+.stat-val {
+  color: #f4f4f5;
+  font-size: 15px;
+  font-weight: bold;
+}
+
+.ping-btn {
+  width: 304px;
+  height: 46px;
+  border-radius: 23px;
+  background-color: #0ea5e9;
+  justify-content: center;
+  align-items: center;
+  margin-top: 4px;
+}
+
+.ping-text {
+  color: #000000;
+  font-size: 17px;
+  font-weight: bold;
+}
+</style>

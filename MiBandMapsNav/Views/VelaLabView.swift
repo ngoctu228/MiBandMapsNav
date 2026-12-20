@@ -4,15 +4,22 @@ import UIKit
 
 struct VelaLabView: View {
     @ObservedObject var bleManager: BLEManager
+    @ObservedObject var rpkManager: XiaomiRpkManager
 
-    @State private var showFileImporter = false
-    @State private var extractedCandidates: [ExtractedKeyCandidate] = []
+    @State private var extractedCredentials: [ExtractedBandCredential] = []
     @State private var extractorMessage: String?
     @State private var extractorIsError = false
     @State private var targetWriteUUID: String = BLEManager.xiaomiWriteUUIDString
     @State private var customHexPayload: String = ""
     @State private var copiedFeedback = false
+    @State private var exportRpkURL: URL?
+    @State private var showShareSheet = false
+    @State private var rpkActionMessage: String?
     @FocusState private var isInputFocused: Bool
+
+    private var bundledRpkURL: URL? {
+        Bundle.main.url(forResource: "MiBandNav", withExtension: "rpk")
+    }
 
     private func dismissKeyboard() {
         isInputFocused = false
@@ -24,6 +31,7 @@ struct VelaLabView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     authKeySection
+                    rpkInstallAndControlSection
                     gattExplorerSection
                     manualHexSenderSection
                     packetConsoleSection
@@ -36,7 +44,7 @@ struct VelaLabView: View {
             }
             .scrollDismissesKeyboard(.immediately)
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("Xiaomi Vela R&D Lab")
+            .navigationTitle("Vela R&D & .rpk")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
@@ -47,26 +55,24 @@ struct VelaLabView: View {
                     .font(.body.weight(.semibold))
                 }
             }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: false
-            ) { result in
-                handleImportedFileResult(result)
+            .sheet(isPresented: $showShareSheet) {
+                if let url = exportRpkURL {
+                    ShareSheet(items: [url])
+                }
             }
         }
     }
 
-    // MARK: - 1. Auth Key (`encryptKey`) Manager & SQLite Extractor
+    // MARK: - 1. Auth Key (`encryptKey`) Manager & MiFitnessFolderParser
     private var authKeySection: some View {
-        let isValid = AuthKeyExtractor.isValidAuthKey(bleManager.xiaomiAuthKeyHex)
+        let isValid = MiBandAuthHelper.parseAuthKeyData(bleManager.xiaomiAuthKeyHex) != nil
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Auth Key (encryptKey 16-byte)", systemImage: "key.fill")
+                Label("AuthKey (miwear-auth)", systemImage: "key.fill")
                     .font(.headline)
                 Spacer()
-                Text(isValid ? "Hợp lệ (32 hex)" : "Chưa có / Sai")
+                Text(isValid ? "Hợp lệ (16B)" : "Chưa có / Sai")
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -75,21 +81,55 @@ struct VelaLabView: View {
                     .clipShape(Capsule())
             }
 
-            Text("Đường dẫn trong Tệp (Files) hoặc Filza:\nMi Fitness → MHWCahe → <user_id> → VirtualDevice_registerList → manifest.sqlite")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            Picker("Vùng Firmware", selection: $bleManager.xiaomiRegion) {
+                Text("Quốc tế (GL)").tag("GL")
+                Text("Nội địa (CN)").tag("CN")
+            }
+            .pickerStyle(.segmented)
 
-            HStack(spacing: 10) {
+            VStack(spacing: 8) {
                 Button {
                     dismissKeyboard()
-                    showFileImporter = true
+                    pickMiFitnessFolder()
                 } label: {
-                    Label("Nhập manifest.sqlite", systemImage: "doc.badge.gearshape")
+                    Label("Chọn thư mục Mi Fitness / MHWCahe", systemImage: "folder.badge.gearshape")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+
+                HStack(spacing: 8) {
+                    Button {
+                        dismissKeyboard()
+                        pickMiFitnessFile()
+                    } label: {
+                        Label("Nhập .sqlite / .zip", systemImage: "doc.zipper")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        dismissKeyboard()
+                        scanAppDocumentsFolder()
+                    } label: {
+                        Label("Quét thư mục app", systemImage: "tray.and.arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("Nhập 32 ký tự hex AuthKey...", text: $bleManager.xiaomiAuthKeyHex)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($isInputFocused)
+                    .submitLabel(.done)
+                    .onSubmit { dismissKeyboard() }
 
                 Button {
                     dismissKeyboard()
@@ -97,23 +137,10 @@ struct VelaLabView: View {
                         bleManager.xiaomiAuthKeyHex = AuthKeyExtractor.normalizeHexKey(pasted)
                     }
                 } label: {
-                    Label("Dán Key", systemImage: "doc.on.clipboard")
-                        .font(.caption.weight(.semibold))
+                    Image(systemName: "doc.on.clipboard")
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.regular)
             }
-
-            TextField("Nhập 32 ký tự hex Auth Key...", text: $bleManager.xiaomiAuthKeyHex)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption.monospaced())
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .focused($isInputFocused)
-                .submitLabel(.done)
-                .onSubmit {
-                    dismissKeyboard()
-                }
 
             if let msg = extractorMessage {
                 Text(msg)
@@ -121,23 +148,26 @@ struct VelaLabView: View {
                     .foregroundStyle(extractorIsError ? .red : .green)
             }
 
-            if !extractedCandidates.isEmpty {
+            if !extractedCredentials.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Key tìm thấy trong file:")
+                    Text("Thiết bị tìm thấy:")
                         .font(.caption.weight(.semibold))
-                    ForEach(extractedCandidates) { item in
+                    ForEach(extractedCredentials) { item in
                         Button {
                             bleManager.xiaomiAuthKeyHex = item.authKeyHex
-                            extractorMessage = "Đã chọn Auth Key từ \(item.sourceLabel)."
+                            bleManager.xiaomiRegion = item.region
+                            extractorMessage = "Đã chọn \(item.name) (\(item.region))."
                             extractorIsError = false
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
+                                Text("\(item.name) (\(item.region))")
+                                    .font(.caption.weight(.bold))
                                 Text(item.authKeyHex)
-                                    .font(.caption2.monospaced().bold())
-                                Text("\(item.sourceLabel)\(item.contextHint.isEmpty ? "" : " • \(item.contextHint)")")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.blue)
+                                Text("\(item.macAddress.isEmpty ? "" : item.macAddress + " • ")\(item.source)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(2)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(8)
@@ -154,11 +184,139 @@ struct VelaLabView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    // MARK: - 2. GATT Services & Xiaomi Endpoints Inspector
+    // MARK: - 2. QuickApp (.rpk) Installer & Real-Time Interconnect Control
+    private var rpkInstallAndControlSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("QuickApp MiBandNav.rpk", systemImage: "app.badge.checkmark")
+                    .font(.headline)
+                Spacer()
+                Text(bleManager.isMiWearAuthenticated ? "Auth OK" : "Chưa Auth")
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(bleManager.isMiWearAuthenticated ? Color.green.opacity(0.18) : Color.secondary.opacity(0.18))
+                    .foregroundStyle(bleManager.isMiWearAuthenticated ? .green : .secondary)
+                    .clipShape(Capsule())
+            }
+
+            if let info = bleManager.deviceInfo {
+                Text("Model: \(info.model) • FW: \(info.firmware) • \(bleManager.transportMode.rawValue)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if bleManager.transportMode != .unknown {
+                Text("Transport: \(bleManager.transportMode.rawValue)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let supports = bleManager.supportsThirdPartyApp {
+                Label(
+                    supports
+                        ? "Firmware hỗ trợ QuickApp (type=20) qua BLE!"
+                        : "Firmware chưa phản hồi type=20 qua BLE (nếu dùng bản Global stock, hãy Xuất .rpk để cài qua AstroBox / Mod Mi Fitness).",
+                    systemImage: supports ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(supports ? .green : .orange)
+            }
+
+            if bleManager.isInstallingRpk {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: bleManager.installProgress)
+                    Text(bleManager.installStatusText)
+                        .font(.caption2)
+                        .foregroundStyle(.blue)
+                }
+            }
+
+            if let bundled = bundledRpkURL {
+                Button {
+                    dismissKeyboard()
+                    if let data = try? Data(contentsOf: bundled) {
+                        installRpkData(data)
+                    }
+                } label: {
+                    Label("Cài / Cập nhật MiBandNav.rpk tích hợp sẵn", systemImage: "arrow.down.app.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!bleManager.isMiWearAuthenticated || bleManager.isInstallingRpk)
+            } else {
+                Text("Bản build này chưa nhúng sẵn MiBandNav.rpk — bạn có thể chọn file .rpk rời bên dưới.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    dismissKeyboard()
+                    pickCustomRpkFile()
+                } label: {
+                    Label("Chọn file .rpk", systemImage: "folder")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!bleManager.isMiWearAuthenticated || bleManager.isInstallingRpk)
+
+                if let bundled = bundledRpkURL {
+                    Button {
+                        exportRpkURL = bundled
+                        showShareSheet = true
+                    } label: {
+                        Label("Xuất .rpk", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    rpkManager.requestInstalledAppList()
+                } label: {
+                    Label("Danh sách .rpk", systemImage: "list.bullet")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!bleManager.isMiWearAuthenticated)
+
+                Button {
+                    rpkManager.launchAndPingWatchApp()
+                } label: {
+                    Label("Mở & Ping .rpk", systemImage: "paperplane.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(.purple)
+                .disabled(!bleManager.isMiWearAuthenticated)
+            }
+
+            Text("Trạng thái RPK: \(rpkManager.lastStatus) (Đã gửi: \(rpkManager.totalFramesSent), Ack #\(rpkManager.lastAckSeq))")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if let rpkActionMessage {
+                Text(rpkActionMessage)
+                    .font(.caption)
+                    .foregroundStyle(.blue)
+            }
+        }
+        .padding()
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: - 3. GATT Services & Xiaomi Endpoints Inspector
     private var gattExplorerSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("GATT Services & Endpoints", systemImage: "antenna.radiowaves.left.and.right")
+                Label("GATT Services & Auth Handshake", systemImage: "antenna.radiowaves.left.and.right")
                     .font(.headline)
                 Spacer()
                 Text("\(bleManager.discoveredGATTServices.count) services")
@@ -171,28 +329,26 @@ struct VelaLabView: View {
                     dismissKeyboard()
                     bleManager.discoverAllGATTServices()
                 } label: {
-                    Label("Quét toàn bộ GATT", systemImage: "arrow.clockwise")
+                    Label("Quét GATT", systemImage: "arrow.clockwise")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
 
                 Button {
                     dismissKeyboard()
-                    bleManager.sendXiaomiEndpointProbe()
+                    bleManager.startMiWearAuthentication()
                 } label: {
-                    Label("Test Auth Probe", systemImage: "bolt.horizontal.fill")
+                    Label("Kết nối & Auth", systemImage: "bolt.horizontal.fill")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .tint(.purple)
-                .controlSize(.regular)
             }
 
             if bleManager.discoveredGATTServices.isEmpty {
-                Text("Chưa có dữ liệu GATT. Hãy bấm \"Quét toàn bộ GATT\" khi Band đang kết nối để kiểm tra các UUID thật (ví dụ FE95 / 00000051 / 00000052).")
+                Text("Mẹo: Vuốt tắt hẳn app Mi Fitness khỏi đa nhiệm iPhone trước khi bấm \"Kết nối & Auth\" để Band không bị chiếm phiên BLE.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -218,43 +374,29 @@ struct VelaLabView: View {
                                             .clipShape(Capsule())
                                     }
                                 }
-
                                 Text("Props: \(char.propertiesDescription)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
-
                                 if let val = char.lastValueHex {
                                     Text("Value: \(val)")
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.green)
                                 }
-
                                 HStack(spacing: 8) {
                                     if char.canRead {
-                                        Button("Read") {
-                                            bleManager.readCharacteristic(uuidString: char.uuid)
-                                        }
-                                        .font(.caption2)
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
+                                        Button("Read") { bleManager.readCharacteristic(uuidString: char.uuid) }
+                                            .font(.caption2).buttonStyle(.bordered).controlSize(.mini)
                                     }
                                     if char.canNotify {
                                         Button(char.isNotifying ? "Notify ON" : "Notify") {
                                             bleManager.toggleNotify(forCharacteristicUUID: char.uuid)
                                         }
-                                        .font(.caption2)
-                                        .buttonStyle(.bordered)
-                                        .tint(char.isNotifying ? .green : .blue)
-                                        .controlSize(.mini)
+                                        .font(.caption2).buttonStyle(.bordered)
+                                        .tint(char.isNotifying ? .green : .blue).controlSize(.mini)
                                     }
                                     if char.canWrite || char.canWriteWithoutResponse {
-                                        Button("Chọn TX") {
-                                            targetWriteUUID = char.uuid
-                                        }
-                                        .font(.caption2)
-                                        .buttonStyle(.bordered)
-                                        .tint(.purple)
-                                        .controlSize(.mini)
+                                        Button("Chọn TX") { targetWriteUUID = char.uuid }
+                                            .font(.caption2).buttonStyle(.bordered).tint(.purple).controlSize(.mini)
                                     }
                                 }
                             }
@@ -272,7 +414,7 @@ struct VelaLabView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    // MARK: - 3. Manual Raw Hex TX Tester
+    // MARK: - 4. Manual Raw Hex TX Tester
     private var manualHexSenderSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Gửi Raw Hex tới GATT Characteristic")
@@ -286,7 +428,7 @@ struct VelaLabView: View {
                 .focused($isInputFocused)
 
             HStack(spacing: 8) {
-                TextField("Ví dụ: 08 01 10 01", text: $customHexPayload)
+                TextField("Ví dụ: 00 00 02 02 ...", text: $customHexPayload)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption.monospaced())
                     .textInputAutocapitalization(.never)
@@ -307,7 +449,7 @@ struct VelaLabView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    // MARK: - 4. Packet Console (TX / RX / GATT Logs)
+    // MARK: - 5. Packet Console
     private var packetConsoleSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -327,17 +469,15 @@ struct VelaLabView: View {
                 .controlSize(.mini)
 
                 if !bleManager.packetLogs.isEmpty {
-                    Button("Xóa") {
-                        bleManager.clearPacketLogs()
-                    }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    Button("Xóa") { bleManager.clearPacketLogs() }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                 }
             }
 
             if bleManager.packetLogs.isEmpty {
-                Text("Chưa có gói tin BLE nào. Bấm \"Quét toàn bộ GATT\" hoặc \"Test Auth Probe\" để xem dữ liệu thực tế từ Mi Band 8 Pro.")
+                Text("Chưa có gói tin BLE nào.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -382,25 +522,78 @@ struct VelaLabView: View {
         }
     }
 
-    private func handleImportedFileResult(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            extractorMessage = "Không thể chọn file: \(error.localizedDescription)"
-            extractorIsError = true
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            do {
-                let candidates = try AuthKeyExtractor.extractFromImportedFile(at: url)
-                extractedCandidates = candidates
-                if let first = candidates.first {
-                    bleManager.xiaomiAuthKeyHex = first.authKeyHex
+    // MARK: - Pickers & Actions
+    private func pickMiFitnessFolder() {
+        NativeDocumentPicker.shared.presentFolderPicker { folderURL in
+            let accessed = folderURL.startAccessingSecurityScopedResource()
+            extractorMessage = "Đang quét thư mục \(folderURL.lastPathComponent)..."
+            extractorIsError = false
+            Task.detached {
+                defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
+                let report = MiFitnessFolderParser.scanFolderAlreadyAccessedWithReport(at: folderURL)
+                await MainActor.run {
+                    applyScanReport(report, originLabel: folderURL.lastPathComponent)
                 }
-                extractorMessage = "Đã trích xuất \(candidates.count) Auth Key từ \(url.lastPathComponent)!"
-                extractorIsError = false
+            }
+        }
+    }
+
+    private func pickMiFitnessFile() {
+        NativeDocumentPicker.shared.presentFilePicker(contentTypes: NativeDocumentPicker.miFitnessFileTypes) { urls in
+            guard let first = urls.first else { return }
+            extractorMessage = "Đang phân tích \(first.lastPathComponent)..."
+            extractorIsError = false
+            Task.detached {
+                let report = MiFitnessFolderParser.scanSingleFileWithReport(at: first)
+                await MainActor.run {
+                    applyScanReport(report, originLabel: first.lastPathComponent)
+                }
+            }
+        }
+    }
+
+    private func scanAppDocumentsFolder() {
+        extractorMessage = "Đang quét thư mục ứng dụng..."
+        extractorIsError = false
+        Task.detached {
+            let report = MiFitnessFolderParser.scanAppDocumentsFolderWithReport()
+            await MainActor.run {
+                applyScanReport(report, originLabel: "Documents")
+            }
+        }
+    }
+
+    private func applyScanReport(_ report: MiFitnessScanReport, originLabel: String) {
+        extractedCredentials = report.credentials
+        if let first = report.credentials.first {
+            bleManager.xiaomiAuthKeyHex = first.authKeyHex
+            bleManager.xiaomiRegion = first.region
+            extractorMessage = "Tìm thấy \(report.credentials.count) AuthKey từ \(originLabel)!"
+            extractorIsError = false
+        } else {
+            extractorMessage = "Không tìm thấy AuthKey trong \(originLabel) (đã quét \(report.filesScanned) file, \(report.sqliteOpened) SQLite). Mẹo: copy thư mục MHWCahe vào Trên iPhone → MiBand Nav rồi bấm Quét thư mục app."
+            extractorIsError = true
+        }
+    }
+
+    private func pickCustomRpkFile() {
+        NativeDocumentPicker.shared.presentFilePicker(contentTypes: NativeDocumentPicker.rpkFileTypes) { urls in
+            guard let first = urls.first, let data = try? Data(contentsOf: first) else {
+                rpkActionMessage = "Không đọc được file .rpk đã chọn."
+                return
+            }
+            installRpkData(data)
+        }
+    }
+
+    private func installRpkData(_ data: Data) {
+        rpkActionMessage = "Đang cài đặt .rpk lên đồng hồ..."
+        Task {
+            do {
+                let installed = try await bleManager.installRpk(data: data)
+                rpkActionMessage = "Cài thành công \(installed.name) v\(installed.versionCode)!"
             } catch {
-                extractedCandidates = []
-                extractorMessage = error.localizedDescription
-                extractorIsError = true
+                rpkActionMessage = "Lỗi cài .rpk: \(error.localizedDescription)"
             }
         }
     }

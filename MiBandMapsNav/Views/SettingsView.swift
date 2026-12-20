@@ -9,19 +9,27 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Google Directions API") {
-                    SecureField("Nhập Google Maps API Key...", text: $navigationManager.googleAPIKey)
+                Section("Nguồn chỉ đường") {
+                    Picker("Nhà cung cấp mặc định", selection: $navigationManager.routeProvider) {
+                        ForEach(RouteProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+
+                    SecureField("Google Directions API Key (không bắt buộc)", text: $navigationManager.googleAPIKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    Toggle("Dùng Apple Maps khi chưa có Google Key", isOn: $navigationManager.useAppleMapsFallback)
+                    Toggle("Dùng Apple Maps fallback khi OSRM lỗi", isOn: $navigationManager.useAppleMapsFallback)
 
-                    Text("Nếu chưa có Google API Key, bạn vẫn có thể test ngay bằng nút \"Chạy thử (5s/chặng)\" hoặc dùng Apple Maps fallback để dẫn đường GPS thực tế.")
+                    Text("Mặc định dùng OpenStreetMap (OSRM) + Apple Maps hoàn toàn miễn phí, không cần Google API Key. Link chia sẻ từ Google Maps vẫn được giải mã và dẫn đường bình thường.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
-                Section("Bluetooth & Mi Band 8 Pro") {
+                Section("Đẩy dữ liệu lên Mi Band 8 Pro") {
+                    Toggle("Đẩy real-time sang QuickApp (.rpk)", isOn: $navigationManager.streamToRpkEnabled)
+                    Toggle("Bắn thông báo ANCS dự phòng", isOn: $navigationManager.ancsFallbackEnabled)
                     Toggle("Tự động kết nối lại BLE", isOn: $bleManager.autoReconnectEnabled)
 
                     Button("Đọc lại mức pin (0x180F)") {
@@ -36,11 +44,11 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("Checklist hiển thị trên Mi Band 8 Pro (ANCS)") {
-                    Label("1. Ghép đôi Mi Band 8 Pro trong app Mi Fitness.", systemImage: "1.circle")
-                    Label("2. Mi Fitness > Thiết bị > Thông báo ứng dụng > Bật \"MiBand Nav\".", systemImage: "2.circle")
-                    Label("3. Cài đặt iPhone > Bluetooth > chữ (i) cạnh Mi Band 8 Pro > Bật \"Chia sẻ thông báo hệ thống\".", systemImage: "3.circle")
-                    Label("4. Khi đi đường, khóa màn hình hoặc chạy nền để iOS đẩy ANCS nhanh nhất lên cổ tay.", systemImage: "4.circle")
+                Section("Hướng dẫn cài đặt Beta (.rpk + ANCS)") {
+                    Label("1. Vào tab Vela Lab để lấy AuthKey từ Mi Fitness (MHWCahe).", systemImage: "1.circle")
+                    Label("2. Vuốt tắt hẳn Mi Fitness rồi bấm Kết nối & Auth trong Vela Lab.", systemImage: "2.circle")
+                    Label("3. Cài MiBandNav.rpk (hoặc Xuất .rpk cài qua AstroBox nếu bản Global khóa cài qua BLE).", systemImage: "3.circle")
+                    Label("4. Bật thêm Chia sẻ thông báo hệ thống + Mi Fitness > MiBand Nav để ANCS chạy song song.", systemImage: "4.circle")
                 }
                 .font(.caption)
             }

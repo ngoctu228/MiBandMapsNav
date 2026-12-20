@@ -35,24 +35,67 @@
 	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Ứng dụng cần quyền Bluetooth để tìm, kết nối và theo dõi trạng thái pin của Xiaomi Smart Band 8 Pro.</string>
+	<string>Ứng dụng cần quyền Bluetooth để kết nối, đồng bộ chỉ đường real-time và cài đặt QuickApp lên Xiaomi Smart Band 8 Pro.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
-	<string>Ứng dụng cần quyền Bluetooth để theo dõi kết nối với vòng đeo tay thông minh.</string>
+	<string>Ứng dụng cần quyền Bluetooth để giao tiếp trực tiếp với vòng đeo tay Xiaomi Vela OS.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Ứng dụng cần quyền vị trí liên tục (kể cả khi tắt màn hình) để tính khoảng cách tới ngã rẽ và gửi chỉ đường lên Mi Band 8 Pro.</string>
+	<string>Ứng dụng cần quyền vị trí liên tục (kể cả khi tắt màn hình) để tính tốc độ, khoảng cách tới ngã rẽ và đẩy chỉ đường lên Mi Band 8 Pro.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Ứng dụng cần vị trí hiện tại để lấy lộ trình từ Google Maps và dẫn đường theo thời gian thực.</string>
+	<string>Ứng dụng cần vị trí hiện tại để dẫn đường real-time và vẽ bản đồ.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>
 		<string>bluetooth-central</string>
 	</array>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.archive</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Xiaomi Vela QuickApp Package</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.xiaomi.vela.rpk</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>rpk</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>SQLite Database</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.sqlite.database</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>sqlite</string>
+					<string>db</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

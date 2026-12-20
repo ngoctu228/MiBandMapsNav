@@ -1,0 +1,46 @@
+{
+  "package": "com.mibandmaps.nav",
+  "name": "MiBand Nav",
+  "versionName": "0.9.0",
+  "versionCode": 1,
+  "minPlatformVersion": 1000,
+  "icon": "/common/logo.png",
+  "deviceTypeList": [
+    "watch"
+  ],
+  "features": [
+    {
+      "name": "system.interconnect"
+    },
+    {
+      "name": "system.storage"
+    },
+    {
+      "name": "system.brightness"
+    },
+    {
+      "name": "system.vibrator"
+    },
+    {
+      "name": "system.router"
+    }
+  ],
+  "config": {
+    "logLevel": "log",
+    "designWidth": 336
+  },
+  "router": {
+    "entry": "pages/nav",
+    "pages": {
+      "pages/nav": {
+        "component": "nav"
+      },
+      "pages/sync": {
+        "component": "sync"
+      }
+    }
+  },
+  "display": {
+    "backgroundColor": "#000000"
+  }
+}

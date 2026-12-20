@@ -8,6 +8,7 @@ enum DirectionsError: LocalizedError {
     case networkFailure(String)
     case apiError(String)
     case emptyRoute
+    case geocodeFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -18,9 +19,11 @@ enum DirectionsError: LocalizedError {
         case .networkFailure(let detail):
             return "Lỗi mạng: \(detail)"
         case .apiError(let message):
-            return "Google Maps API báo lỗi: \(message)"
+            return "API chỉ đường báo lỗi: \(message)"
         case .emptyRoute:
             return "Không tìm thấy lộ trình phù hợp tới điểm đến."
+        case .geocodeFailed(let query):
+            return "Không tìm thấy tọa độ cho điểm đến: \(query)"
         }
     }
 }
@@ -30,10 +33,211 @@ struct RouteResult {
     let totalDistanceMeters: Int
     let totalDurationText: String
     let steps: [NavigationStep]
+    let polyline: [CLLocationCoordinate2D]
     let source: RouteSource
 }
 
 enum GoogleDirectionsService {
+    // MARK: - Unified Multi-Provider Router
+    static func fetchRoute(
+        origin: CLLocationCoordinate2D,
+        destinationQuery: String,
+        travelMode: TravelMode,
+        provider: RouteProvider,
+        googleAPIKey: String,
+        useAppleMapsFallback: Bool
+    ) async throws -> RouteResult {
+        let trimmedKey = googleAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch provider {
+        case .auto:
+            do {
+                return try await fetchOSRMRoute(
+                    origin: origin,
+                    destinationQuery: destinationQuery,
+                    travelMode: travelMode
+                )
+            } catch {
+                if !trimmedKey.isEmpty {
+                    if let gRoute = try? await fetchGoogleRoute(
+                        origin: origin,
+                        destination: destinationQuery,
+                        travelMode: travelMode,
+                        apiKey: trimmedKey
+                    ) {
+                        return gRoute
+                    }
+                }
+                return try await fetchAppleMapsFallbackRoute(
+                    origin: origin,
+                    destinationQuery: destinationQuery,
+                    travelMode: travelMode
+                )
+            }
+
+        case .osrm:
+            do {
+                return try await fetchOSRMRoute(
+                    origin: origin,
+                    destinationQuery: destinationQuery,
+                    travelMode: travelMode
+                )
+            } catch {
+                if useAppleMapsFallback {
+                    return try await fetchAppleMapsFallbackRoute(
+                        origin: origin,
+                        destinationQuery: destinationQuery,
+                        travelMode: travelMode
+                    )
+                }
+                throw error
+            }
+
+        case .appleMaps:
+            return try await fetchAppleMapsFallbackRoute(
+                origin: origin,
+                destinationQuery: destinationQuery,
+                travelMode: travelMode
+            )
+
+        case .googleMaps:
+            if !trimmedKey.isEmpty {
+                return try await fetchGoogleRoute(
+                    origin: origin,
+                    destination: destinationQuery,
+                    travelMode: travelMode,
+                    apiKey: trimmedKey
+                )
+            }
+            // Keyless Google Maps link mode: resolve query via OSM/Apple and route with OSRM -> Apple Maps
+            do {
+                return try await fetchOSRMRoute(
+                    origin: origin,
+                    destinationQuery: destinationQuery,
+                    travelMode: travelMode
+                )
+            } catch {
+                return try await fetchAppleMapsFallbackRoute(
+                    origin: origin,
+                    destinationQuery: destinationQuery,
+                    travelMode: travelMode
+                )
+            }
+        }
+    }
+
+    // MARK: - OpenStreetMap OSRM Public Free Routing (No API Key Required)
+    static func fetchOSRMRoute(
+        origin: CLLocationCoordinate2D,
+        destinationQuery: String,
+        travelMode: TravelMode
+    ) async throws -> RouteResult {
+        guard let resolved = await PlaceSearchService.geocodeDestination(destinationQuery, near: origin) else {
+            throw DirectionsError.geocodeFailed(destinationQuery)
+        }
+
+        let destCoord = resolved.coordinate
+        let profile = travelMode.osrmProfile
+        let coordPair = "\(origin.longitude),\(origin.latitude);\(destCoord.longitude),\(destCoord.latitude)"
+
+        var components = URLComponents(string: "https://router.project-osrm.org/route/v1/\(profile)/\(coordPair)")
+        components?.queryItems = [
+            URLQueryItem(name: "steps", value: "true"),
+            URLQueryItem(name: "overview", value: "full"),
+            URLQueryItem(name: "geometries", value: "geojson")
+        ]
+
+        guard let url = components?.url else {
+            throw DirectionsError.invalidURL
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        request.setValue("MiBandMapsNav/0.9-beta", forHTTPHeaderField: "User-Agent")
+
+        let data: Data
+        do {
+            let (respData, _) = try await URLSession.shared.data(for: request)
+            data = respData
+        } catch {
+            throw DirectionsError.networkFailure(error.localizedDescription)
+        }
+
+        let decoded = try JSONDecoder().decode(OSRMResponse.self, from: data)
+        guard decoded.code == "Ok", let route = decoded.routes.first, let leg = route.legs.first, !leg.steps.isEmpty else {
+            throw DirectionsError.apiError(decoded.message ?? decoded.code)
+        }
+
+        let polylineCoords: [CLLocationCoordinate2D] = route.geometry?.coordinates.compactMap { pair in
+            guard pair.count >= 2 else { return nil }
+            return CLLocationCoordinate2D(latitude: pair[1], longitude: pair[0])
+        } ?? []
+
+        var mappedSteps: [NavigationStep] = []
+        for (idx, step) in leg.steps.enumerated() {
+            let maneuver = mapOSRMManeuver(type: step.maneuver.type, modifier: step.maneuver.modifier)
+            let roadRaw = step.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedRoad = StreetNameCleaner.clean(roadRaw)
+            let instructionText = buildVietnameseOSRMInstruction(
+                maneuver: maneuver,
+                road: cleanedRoad.isEmpty ? roadRaw : cleanedRoad
+            )
+            let loc = step.maneuver.location
+            let startCoord = loc.count >= 2
+                ? CLLocationCoordinate2D(latitude: loc[1], longitude: loc[0])
+                : origin
+
+            let nextStepLoc = (idx + 1 < leg.steps.count) ? leg.steps[idx + 1].maneuver.location : nil
+            let endCoord: CLLocationCoordinate2D
+            if let nextLoc = nextStepLoc, nextLoc.count >= 2 {
+                endCoord = CLLocationCoordinate2D(latitude: nextLoc[1], longitude: nextLoc[0])
+            } else {
+                endCoord = destCoord
+            }
+
+            if maneuver == .arrive && mappedSteps.last?.maneuver == .arrive {
+                continue
+            }
+
+            mappedSteps.append(
+                NavigationStep(
+                    index: mappedSteps.count,
+                    instruction: instructionText,
+                    streetName: cleanedRoad.isEmpty ? resolved.displayName : cleanedRoad,
+                    maneuver: maneuver,
+                    distanceMeters: max(0, Int(step.distance)),
+                    startCoordinate: startCoord,
+                    endCoordinate: endCoord
+                )
+            )
+        }
+
+        if mappedSteps.last?.maneuver != .arrive {
+            mappedSteps.append(
+                NavigationStep(
+                    index: mappedSteps.count,
+                    instruction: "Đã đến \(resolved.displayName)",
+                    streetName: StreetNameCleaner.clean(resolved.displayName),
+                    maneuver: .arrive,
+                    distanceMeters: 0,
+                    startCoordinate: destCoord,
+                    endCoordinate: destCoord
+                )
+            )
+        }
+
+        let minutes = max(1, Int((route.duration / 60.0).rounded()))
+        return RouteResult(
+            destinationName: resolved.displayName,
+            totalDistanceMeters: Int(route.distance),
+            totalDurationText: formatDuration(minutes: minutes),
+            steps: mappedSteps,
+            polyline: polylineCoords,
+            source: .osrm
+        )
+    }
+
+    // MARK: - Google Directions API (Optional Key)
     static func fetchGoogleRoute(
         origin: CLLocationCoordinate2D,
         destination: String,
@@ -98,7 +302,6 @@ enum GoogleDirectionsService {
             )
         }
 
-        // Append explicit arrival step using destination coordinate
         let lastCoord = CLLocationCoordinate2D(
             latitude: leg.endLocation.lat,
             longitude: leg.endLocation.lng
@@ -115,35 +318,27 @@ enum GoogleDirectionsService {
             )
         )
 
+        let polyline = decodeGooglePolyline(route.overviewPolyline?.points ?? "")
         return RouteResult(
             destinationName: leg.endAddress,
             totalDistanceMeters: leg.distance.value,
             totalDurationText: leg.duration.text,
             steps: mappedSteps,
+            polyline: polyline.isEmpty ? mappedSteps.map(\.startCoordinate) : polyline,
             source: .googleMaps
         )
     }
 
+    // MARK: - Apple Maps Native Routing (MKDirections - No API Key Required)
     static func fetchAppleMapsFallbackRoute(
         origin: CLLocationCoordinate2D,
         destinationQuery: String,
         travelMode: TravelMode
     ) async throws -> RouteResult {
-        let destPlacemark: CLPlacemark
-        if let coord = parseCoordinateString(destinationQuery) {
-            destPlacemark = MKPlacemark(coordinate: coord)
-        } else {
-            let geocoder = CLGeocoder()
-            let placemarks = try await geocoder.geocodeAddressString(destinationQuery)
-            guard let first = placemarks.first else {
-                throw DirectionsError.emptyRoute
-            }
-            destPlacemark = first
-        }
-
-        guard let destCoord = destPlacemark.location?.coordinate else {
+        guard let resolved = await PlaceSearchService.geocodeDestination(destinationQuery, near: origin) else {
             throw DirectionsError.emptyRoute
         }
+        let destCoord = resolved.coordinate
 
         let request = MKDirections.Request()
         request.source = MKMapItem(placemark: MKPlacemark(coordinate: origin))
@@ -185,7 +380,7 @@ enum GoogleDirectionsService {
             NavigationStep(
                 index: mappedSteps.count,
                 instruction: "Đã đến điểm đến",
-                streetName: destPlacemark.name ?? destinationQuery,
+                streetName: resolved.displayName,
                 maneuver: .arrive,
                 distanceMeters: 0,
                 startCoordinate: destCoord,
@@ -193,16 +388,27 @@ enum GoogleDirectionsService {
             )
         )
 
-        let minutes = max(1, Int(route.expectedTravelTime / 60))
+        var polyCoords: [CLLocationCoordinate2D] = []
+        let pointCount = route.polyline.pointCount
+        if pointCount > 0 {
+            let pts = route.polyline.points()
+            for i in 0..<pointCount {
+                polyCoords.append(pts[i].coordinate)
+            }
+        }
+
+        let minutes = max(1, Int((route.expectedTravelTime / 60).rounded()))
         return RouteResult(
-            destinationName: destPlacemark.name ?? destinationQuery,
+            destinationName: resolved.displayName,
             totalDistanceMeters: Int(route.distance),
-            totalDurationText: "\(minutes) phút",
+            totalDurationText: formatDuration(minutes: minutes),
             steps: mappedSteps,
+            polyline: polyCoords,
             source: .appleMapsFallback
         )
     }
 
+    // MARK: - Mock Simulation Route
     static func mockSimulationRoute() -> RouteResult {
         let baseSteps: [(String, String, ManeuverType, Int, Double, Double)] = [
             ("Đi thẳng theo Đường Nguyễn Thị Minh Khai", "Nguyễn Thị Minh Khai", .straight, 450, 10.7769, 106.6951),
@@ -214,14 +420,17 @@ enum GoogleDirectionsService {
         ]
 
         let steps = baseSteps.enumerated().map { idx, item in
-            NavigationStep(
+            let nextCoord = idx + 1 < baseSteps.count
+                ? CLLocationCoordinate2D(latitude: baseSteps[idx + 1].4, longitude: baseSteps[idx + 1].5)
+                : CLLocationCoordinate2D(latitude: item.4, longitude: item.5)
+            return NavigationStep(
                 index: idx,
                 instruction: item.0,
                 streetName: item.1,
                 maneuver: item.2,
                 distanceMeters: item.3,
                 startCoordinate: CLLocationCoordinate2D(latitude: item.4, longitude: item.5),
-                endCoordinate: CLLocationCoordinate2D(latitude: item.4 + 0.001, longitude: item.5 + 0.001)
+                endCoordinate: nextCoord
             )
         }
 
@@ -230,16 +439,47 @@ enum GoogleDirectionsService {
             totalDistanceMeters: 1900,
             totalDurationText: "7 phút (Mock)",
             steps: steps,
+            polyline: steps.map(\.startCoordinate),
             source: .simulation
         )
     }
 
-    private static func parseCoordinateString(_ text: String) -> CLLocationCoordinate2D? {
-        let parts = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard parts.count == 2, let lat = Double(parts[0]), let lng = Double(parts[1]) else {
-            return nil
+    // MARK: - Helpers
+    private static func mapOSRMManeuver(type: String, modifier: String?) -> ManeuverType {
+        let t = type.lowercased()
+        let m = modifier?.lowercased() ?? ""
+
+        if t == "arrive" { return .arrive }
+        if t == "roundabout" || t == "rotary" || t == "exit roundabout" { return .roundabout }
+        if t == "merge" { return .merge }
+        if t == "on ramp" || t == "off ramp" { return .ramp }
+        if m == "uturn" { return .uTurn }
+        if m == "slight left" { return .slightLeft }
+        if m == "slight right" { return .slightRight }
+        if m == "sharp left" { return .sharpLeft }
+        if m == "sharp right" { return .sharpRight }
+        if m == "left" { return .turnLeft }
+        if m == "right" { return .turnRight }
+        return .straight
+    }
+
+    private static func buildVietnameseOSRMInstruction(maneuver: ManeuverType, road: String) -> String {
+        if maneuver == .arrive {
+            return road.isEmpty ? "Đã đến điểm đến" : "Đã đến \(road)"
         }
-        return CLLocationCoordinate2D(latitude: lat, longitude: lng)
+        if road.isEmpty {
+            return maneuver.shortActionLabel
+        }
+        return "\(maneuver.shortActionLabel) vào \(road)"
+    }
+
+    private static func formatDuration(minutes: Int) -> String {
+        if minutes >= 60 {
+            let h = minutes / 60
+            let m = minutes % 60
+            return m == 0 ? "\(h) giờ" : "\(h)g \(m)p"
+        }
+        return "\(minutes) phút"
     }
 
     private static func stripHTML(_ html: String) -> String {
@@ -257,7 +497,6 @@ enum GoogleDirectionsService {
     }
 
     private static func extractStreetName(fromHTML html: String, fallbackInstruction: String) -> String {
-        // Google Directions wraps street names and directions in <b>...</b> tags; the last bold tag is usually the road name.
         if let regex = try? NSRegularExpression(pattern: #"<b>([^<]+)</b>"#, options: .caseInsensitive) {
             let range = NSRange(html.startIndex..<html.endIndex, in: html)
             let matches = regex.matches(in: html, options: [], range: range)
@@ -272,6 +511,77 @@ enum GoogleDirectionsService {
         }
         return fallbackInstruction
     }
+
+    private static func decodeGooglePolyline(_ encoded: String) -> [CLLocationCoordinate2D] {
+        guard !encoded.isEmpty else { return [] }
+        let bytes = Array(encoded.utf8)
+        var coords: [CLLocationCoordinate2D] = []
+        var idx = 0
+        var lat = 0
+        var lng = 0
+
+        while idx < bytes.count {
+            var result = 0
+            var shift = 0
+            var byte = 0
+            repeat {
+                guard idx < bytes.count else { return coords }
+                byte = Int(bytes[idx]) - 63
+                idx += 1
+                result |= (byte & 0x1F) << shift
+                shift += 5
+            } while byte >= 0x20
+            lat += ((result & 1) != 0) ? ~(result >> 1) : (result >> 1)
+
+            result = 0
+            shift = 0
+            repeat {
+                guard idx < bytes.count else { return coords }
+                byte = Int(bytes[idx]) - 63
+                idx += 1
+                result |= (byte & 0x1F) << shift
+                shift += 5
+            } while byte >= 0x20
+            lng += ((result & 1) != 0) ? ~(result >> 1) : (result >> 1)
+
+            coords.append(CLLocationCoordinate2D(latitude: Double(lat) / 1e5, longitude: Double(lng) / 1e5))
+        }
+        return coords
+    }
+}
+
+private struct OSRMResponse: Decodable {
+    let code: String
+    let message: String?
+    let routes: [OSRMRoute]
+}
+
+private struct OSRMRoute: Decodable {
+    let distance: Double
+    let duration: Double
+    let geometry: OSRMGeometry?
+    let legs: [OSRMLeg]
+}
+
+private struct OSRMGeometry: Decodable {
+    let coordinates: [[Double]]
+}
+
+private struct OSRMLeg: Decodable {
+    let steps: [OSRMStep]
+}
+
+private struct OSRMStep: Decodable {
+    let distance: Double
+    let duration: Double
+    let name: String
+    let maneuver: OSRMManeuver
+}
+
+private struct OSRMManeuver: Decodable {
+    let type: String
+    let modifier: String?
+    let location: [Double]
 }
 
 private struct GoogleDirectionsResponse: Decodable {
@@ -288,6 +598,16 @@ private struct GoogleDirectionsResponse: Decodable {
 
 private struct GoogleRoute: Decodable {
     let legs: [GoogleLeg]
+    let overviewPolyline: GooglePolyline?
+
+    enum CodingKeys: String, CodingKey {
+        case legs
+        case overviewPolyline = "overview_polyline"
+    }
+}
+
+private struct GooglePolyline: Decodable {
+    let points: String
 }
 
 private struct GoogleLeg: Decodable {

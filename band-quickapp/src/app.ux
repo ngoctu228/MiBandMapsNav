@@ -1,0 +1,12 @@
+<script>
+import { initInterconnect } from './common/interconnectBridge'
+
+export default {
+  onCreate() {
+    initInterconnect()
+  },
+  onDestroy() {
+    // Interconnect lifecycle is managed by Xiaomi Vela OS runtime.
+  }
+}
+</script>

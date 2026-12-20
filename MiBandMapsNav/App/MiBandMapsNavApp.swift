@@ -4,14 +4,18 @@ import SwiftUI
 struct MiBandMapsNavApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var bleManager: BLEManager
+    @StateObject private var rpkManager: XiaomiRpkManager
     @StateObject private var notificationDispatcher: NotificationDispatcher
     @StateObject private var navigationManager: NavigationManager
 
     init() {
         let dispatcher = NotificationDispatcher()
+        let ble = BLEManager()
+        let rpk = XiaomiRpkManager(bleManager: ble)
         _notificationDispatcher = StateObject(wrappedValue: dispatcher)
-        _bleManager = StateObject(wrappedValue: BLEManager())
-        _navigationManager = StateObject(wrappedValue: NavigationManager(notificationDispatcher: dispatcher))
+        _bleManager = StateObject(wrappedValue: ble)
+        _rpkManager = StateObject(wrappedValue: rpk)
+        _navigationManager = StateObject(wrappedValue: NavigationManager(notificationDispatcher: dispatcher, rpkManager: rpk))
     }
 
     var body: some Scene {
@@ -19,6 +23,7 @@ struct MiBandMapsNavApp: App {
             TabView {
                 ContentView(
                     bleManager: bleManager,
+                    rpkManager: rpkManager,
                     notificationDispatcher: notificationDispatcher,
                     navigationManager: navigationManager
                 )
@@ -26,9 +31,9 @@ struct MiBandMapsNavApp: App {
                     Label("Dẫn đường", systemImage: "location.north.fill")
                 }
 
-                VelaLabView(bleManager: bleManager)
+                VelaLabView(bleManager: bleManager, rpkManager: rpkManager)
                     .tabItem {
-                        Label("Vela Lab", systemImage: "waveform.path.ecg")
+                        Label("Vela & RPK", systemImage: "applewatch.radiowaves.left.and.right")
                     }
             }
             .onOpenURL { url in
