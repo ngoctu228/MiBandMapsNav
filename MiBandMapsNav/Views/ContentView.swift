@@ -196,7 +196,6 @@ struct ContentView: View {
     // MARK: - 2. G Navigation Style Band 8 Pro Live Preview (with MapKit + Speed)
     private var bandLivePreviewCard: some View {
         let step = navigationManager.currentStep
-        let isArrived = step?.maneuver == .arrive
         let remaining = navigationManager.remainingMetersToTurn
         let focusCoord = navigationManager.isSimulationMode
             ? step?.startCoordinate

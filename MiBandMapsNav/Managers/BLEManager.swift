@@ -398,9 +398,13 @@ final class BLEManager: NSObject, ObservableObject {
             )
             sendPlainWearPacket(step1, label: "AuthStep1")
 
-            if let resp = try? await packetWaiter.wait(timeoutSeconds: 3.5, description: "Auth Step 2") { pkt in
-                pkt.type == MiWearProtobuf.CommandType.account && pkt.subtype == 26
-            } {
+            if let resp = try? await packetWaiter.wait(
+                timeoutSeconds: 3.5,
+                description: "Auth Step 2",
+                matching: { pkt in
+                    pkt.type == MiWearProtobuf.CommandType.account && pkt.subtype == 26
+                }
+            ) {
                 step2Packet = resp
                 matchedVariant = variant
                 break
@@ -455,9 +459,13 @@ final class BLEManager: NSObject, ObservableObject {
         )
         sendPlainWearPacket(step3, label: "AuthStep3")
 
-        guard let step3Result = try? await packetWaiter.wait(timeoutSeconds: 5.0, description: "Auth Step 3") { pkt in
-            pkt.type == MiWearProtobuf.CommandType.account && pkt.subtype == 27
-        } else {
+        guard let step3Result = try? await packetWaiter.wait(
+            timeoutSeconds: 5.0,
+            description: "Auth Step 3",
+            matching: { pkt in
+                pkt.type == MiWearProtobuf.CommandType.account && pkt.subtype == 27
+            }
+        ) else {
             appendPacketLog(direction: .info, charUUID: "AUTH", hex: "", note: "Timeout chờ Auth Step 3.")
             return
         }
@@ -508,9 +516,13 @@ final class BLEManager: NSObject, ObservableObject {
             txCounter = 0
             rxCounter = 0
             sendWearPacket(getInfo, mode: mode, label: "GetDeviceInfo(\(mode.rawValue))")
-            if let resp = try? await packetWaiter.wait(timeoutSeconds: 1.8, description: "GetDeviceInfo") { pkt in
-                pkt.type == MiWearProtobuf.CommandType.system
-            } {
+            if let resp = try? await packetWaiter.wait(
+                timeoutSeconds: 1.8,
+                description: "GetDeviceInfo",
+                matching: { pkt in
+                    pkt.type == MiWearProtobuf.CommandType.system
+                }
+            ) {
                 foundInfo = MiWearProtobuf.parseDeviceInfo(resp)
                 appendPacketLog(
                     direction: .info,
@@ -546,9 +558,13 @@ final class BLEManager: NSObject, ObservableObject {
     func refreshInstalledApps() async throws -> [RpkAppInfo] {
         guard isMiWearAuthenticated else { throw MiWearProtocolError.notConnected }
         sendEncryptedWearPacket(MiWearProtobuf.buildGetAppList(), label: "GetAppList(20/0)")
-        let resp = try await packetWaiter.wait(timeoutSeconds: 4.0, description: "GetAppList (20/0)") { pkt in
-            pkt.type == MiWearProtobuf.CommandType.thirdPartyApp && pkt.subtype == 0
-        }
+        let resp = try await packetWaiter.wait(
+            timeoutSeconds: 4.0,
+            description: "GetAppList (20/0)",
+            matching: { pkt in
+                pkt.type == MiWearProtobuf.CommandType.thirdPartyApp && pkt.subtype == 0
+            }
+        )
         let apps = MiWearProtobuf.parseAppList(resp)
         self.installedApps = apps
         if let found = apps.first(where: { $0.packageName == AppConstants.rpkPackageName }) {
@@ -582,9 +598,13 @@ final class BLEManager: NSObject, ObservableObject {
             MiWearProtobuf.buildPrepareInstall(packageName: meta.packageName, versionCode: meta.versionCode, size: size),
             label: "PrepareInstall(20/1)"
         )
-        let prepResp = try await packetWaiter.wait(timeoutSeconds: 6.0, description: "PrepareInstall (20/1)") { pkt in
-            pkt.type == MiWearProtobuf.CommandType.thirdPartyApp
-        }
+        let prepResp = try await packetWaiter.wait(
+            timeoutSeconds: 6.0,
+            description: "PrepareInstall (20/1)",
+            matching: { pkt in
+                pkt.type == MiWearProtobuf.CommandType.thirdPartyApp
+            }
+        )
         if let approvalCmd = MiWearProtobuf.parsePrepareInstallCmd(prepResp), approvalCmd != 0 {
             throw MiWearProtocolError.installFailed("Band từ chối cài RPK (cmd=\(approvalCmd)).")
         }
@@ -595,9 +615,13 @@ final class BLEManager: NSObject, ObservableObject {
             MiWearProtobuf.buildDataUploadRequest(md5sum: md5, size: size, uploadType: 64),
             label: "DataUploadReq(22/0)"
         )
-        let uploadResp = try await packetWaiter.wait(timeoutSeconds: 6.0, description: "DataUploadAck (22/0)") { pkt in
-            pkt.type == MiWearProtobuf.CommandType.dataUpload
-        }
+        let uploadResp = try await packetWaiter.wait(
+            timeoutSeconds: 6.0,
+            description: "DataUploadAck (22/0)",
+            matching: { pkt in
+                pkt.type == MiWearProtobuf.CommandType.dataUpload
+            }
+        )
         let ack = MiWearProtobuf.parseDataUploadAck(uploadResp)
         let resumePos = Int(ack?.resumePosition ?? 0)
 
@@ -663,9 +687,13 @@ final class BLEManager: NSObject, ObservableObject {
         let ref = targetAppRef ?? RpkRef(packageName: packageName, fingerprint: Data())
         if !interconnectOpen {
             sendEncryptedWearPacket(MiWearProtobuf.buildLaunchApp(ref: ref), label: "LaunchApp(20/4)")
-            _ = try? await packetWaiter.wait(timeoutSeconds: 2.0, description: "AppStatusRequest (20/6)") { pkt in
-                pkt.type == MiWearProtobuf.CommandType.thirdPartyApp && pkt.subtype == 6
-            }
+            _ = try? await packetWaiter.wait(
+                timeoutSeconds: 2.0,
+                description: "AppStatusRequest (20/6)",
+                matching: { pkt in
+                    pkt.type == MiWearProtobuf.CommandType.thirdPartyApp && pkt.subtype == 6
+                }
+            )
             sendEncryptedWearPacket(MiWearProtobuf.buildPhoneAppStatus(ref: ref, status: 1), label: "PhoneAppStatus(1)")
             interconnectOpen = true
             try? await Task.sleep(nanoseconds: 350_000_000)

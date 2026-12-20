@@ -154,10 +154,9 @@ final class NotificationDispatcher: NSObject, ObservableObject {
                 trigger: nil
             )
 
-            self.center.add(request) { [weak self] error in
-                guard error == nil else { return }
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+            do {
+                try await self.center.add(request)
+                await MainActor.run {
                     self.totalSentCount += 1
                     self.logs.insert(
                         NotificationLogEntry(
@@ -172,6 +171,8 @@ final class NotificationDispatcher: NSObject, ObservableObject {
                         self.logs.removeLast(self.logs.count - self.maxLogCount)
                     }
                 }
+            } catch {
+                // Bỏ qua nếu hệ thống từ chối thêm local notification
             }
         }
     }
